@@ -7,6 +7,7 @@ Mission Slider 는 이 키를 대신 받아서 **바로(약 0.05초) 또는 짧�
 
 - `Ctrl+←/→` : 옆 데스크탑으로
 - `Ctrl+1~9`, `Ctrl+0`(10번) : 그 데스크탑으로 한 번에
+- `Ctrl+↑` / `Ctrl+↓` : Mission Control / 앱 Exposé 를 빠르게 (메뉴에서 켜기, 트랙패드 위아래 스와이프도 같이)
 - 세/네 손가락 트랙패드 스와이프도 같은 속도로 (메뉴에서 켜기)
 - 넘어가는 도중에도 다음 키가 바로 먹힘
 - 맨 끝 데스크탑에서 바깥쪽으로 누르면 아무 일도 안 일어남 (검은 화면 방지)
@@ -51,11 +52,13 @@ open "/Applications/Mission Slider.app"
 - 슬라이드 속도: 슬라이더로 0.09~0.5초 (움직이면 슬라이드 모드로 바뀜)
 - 방향 반대로 (스와이프처럼): `Ctrl+→` 가 왼쪽 데스크탑으로
 - 트랙패드 스와이프에도 적용: 화면이 손가락을 따라오지 않고, 밀기 시작하면 바로 넘어감
+- Mission Control 빠르게: `Ctrl+↑/↓` (트랙패드 적용이 켜져 있으면 위아래 스와이프도). 닫을 땐 `Esc`
 - 잠시 끄기, 로그인 시 자동 실행, 설정 파일 열기, 종료
 
 ## 설정 파일
 `~/Library/Application Support/Mission Slider/config.conf` — 저장하면 다음 입력부터 바로 적용됩니다.
-메뉴에 없는 값(`jump_mode`, `fast_gap`, `keys` 등)은 파일 안 설명을 보고 고치면 됩니다.
+메뉴에 없는 값(`jump_mode`, `fast_gap`, `keys`, `mc_speed`, `mc_sign` 등)은 파일 안 설명을 보고 고치면 됩니다.
+문제가 생기면 `~/Library/Logs/Mission Slider.log` 를 보면 됩니다.
 
 ## 다른 키로 쓰고 싶을 때
 Mission Slider 는 `Ctrl+←/→` 와 `Ctrl+숫자` 만 받습니다. 다른 키(예: F22/F23)를 쓰려면 Karabiner-Elements 나 VIA 에서

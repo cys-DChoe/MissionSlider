@@ -13,6 +13,7 @@
 #include <time.h>
 #include <stdio.h>
 #include <stdatomic.h>
+#include <signal.h>
 
 enum { F_TYPE = 55, F_HIDTYPE = 110, F_MOTION = 123, F_PROGRESS = 124, F_POSX = 125, F_POSY = 126,
        F_VELX = 129, F_VELY = 130, F_PHASE = 132, F_PHASE2 = 134, F_ZOOMY = 138, F_SRC = 169,
@@ -302,7 +303,7 @@ static CGEventRef make_v(int phase, bool up, double prog, double delta) {
     CGEventRef a = augment(ev); CFRelease(ev);
     return a;
 }
-static double gMcPush = 0.3;
+static double gMcPush = 0.3, gMcOpenedAt = -1000;
 static void send_v(bool up) {
     const int phases[3] = { BEGAN, CHANGED, ENDED };
     const double prog[3] = { 0.02, gMcPush, gMcPush }, delta[3] = { 0.02, gMcPush - 0.02, 0.0 };
@@ -315,22 +316,58 @@ static void send_v(bool up) {
         CFRelease(ev); CFRelease(g);
     }
 }
-// 지금 열려 있는 화면: 0 없음, 1 Mission Control, 2 앱 Exposé (Dock 창 층으로 판단, InstantSpaceSwitcher 방식)
-static int overlay_state(void) {
-    CFArrayRef list = CGWindowListCopyWindowInfo(kCGWindowListOptionOnScreenOnly, kCGNullWindowID);
+// 지금 열려 있는 화면: 0 없음, 1 Mission Control, 2 앱 Exposé
+// macOS 27 에선 창 목록으로는 구분이 안 돼서, Dock 의 손쉬운 사용 정보(AX)에 "mc" 항목이 있는지로 봄
+static pid_t dock_pid(void) {
+    static pid_t cached = 0;
+    if (cached && kill(cached, 0) == 0) return cached;
+    cached = 0;
+    CFArrayRef list = CGWindowListCopyWindowInfo(kCGWindowListOptionAll, kCGNullWindowID);
     if (!list) return 0;
-    int l18 = 0, l20 = 0;
-    for (CFIndex i = 0; i < CFArrayGetCount(list); i++) {
+    for (CFIndex i = 0; i < CFArrayGetCount(list) && !cached; i++) {
         CFDictionaryRef w = CFArrayGetValueAtIndex(list, i);
         CFStringRef owner = CFDictionaryGetValue(w, kCGWindowOwnerName);
-        if (!owner || !CFEqual(owner, CFSTR("Dock"))) continue;
-        int layer = 0; CFNumberRef ln = CFDictionaryGetValue(w, kCGWindowLayer);
-        if (ln) CFNumberGetValue(ln, kCFNumberIntType, &layer);
-        if (layer == 18) l18++; else if (layer == 20) l20++;
+        if (owner && CFEqual(owner, CFSTR("Dock"))) {
+            CFNumberRef pn = CFDictionaryGetValue(w, kCGWindowOwnerPID);
+            if (pn) CFNumberGetValue(pn, kCFNumberIntType, &cached);
+        }
     }
     CFRelease(list);
-    int st = l18 == 0 ? 0 : (l20 > l18 ? 1 : 2);
-    fprintf(stderr, "overlay: layer18=%d layer20=%d → %s\n", l18, l20, st == 0 ? "없음" : st == 1 ? "Mission Control" : "앱 Exposé");
+    return cached;
+}
+static void ax_str(AXUIElementRef el, CFStringRef attr, char *out, size_t n) {
+    out[0] = 0; CFTypeRef v = NULL;
+    if (AXUIElementCopyAttributeValue(el, attr, &v) == kAXErrorSuccess && v) {
+        if (CFGetTypeID(v) == CFStringGetTypeID()) CFStringGetCString(v, out, (CFIndex)n, kCFStringEncodingUTF8);
+        CFRelease(v);
+    }
+}
+static int overlay_state(void) {
+    pid_t pid = dock_pid(); if (!pid) return 0;
+    AXUIElementRef app = AXUIElementCreateApplication(pid);
+    AXUIElementSetMessagingTimeout(app, 0.2f);
+    CFArrayRef kids = NULL; int st = 0;
+    if (AXUIElementCopyAttributeValue(app, kAXChildrenAttribute, (CFTypeRef *)&kids) == kAXErrorSuccess && kids) {
+        for (CFIndex i = 0; i < CFArrayGetCount(kids); i++) {
+            AXUIElementRef k = (AXUIElementRef)CFArrayGetValueAtIndex(kids, i);
+            char id[128], role[64]; ax_str(k, CFSTR("AXIdentifier"), id, sizeof id); ax_str(k, kAXRoleAttribute, role, sizeof role);
+            if (strcmp(id, "mc") == 0) {
+                st = 1;
+                CFArrayRef gk = NULL;                           // 한 단계 아래에 앱 Exposé 표시가 있으면 2
+                if (AXUIElementCopyAttributeValue(k, kAXChildrenAttribute, (CFTypeRef *)&gk) == kAXErrorSuccess && gk) {
+                    for (CFIndex j = 0; j < CFArrayGetCount(gk) && j < 12; j++) {
+                        AXUIElementRef g = (AXUIElementRef)CFArrayGetValueAtIndex(gk, j);
+                        char gid[128], grole[64]; ax_str(g, CFSTR("AXIdentifier"), gid, sizeof gid); ax_str(g, kAXRoleAttribute, grole, sizeof grole);
+                        if (strstr(gid, "appExpose") || strstr(gid, "AppExpose")) st = 2;
+                    }
+                    CFRelease(gk);
+                }
+            }
+        }
+        CFRelease(kids);
+    }
+    CFRelease(app);
+    fprintf(stderr, "overlay → %s\n", st == 0 ? "없음" : st == 1 ? "Mission Control" : "앱 Exposé");
     return st;
 }
 // Ctrl+↑ / Ctrl+↓: 열려 있으면 닫고, 아니면 엶 (트랙패드에서 반대로 쓸면 닫히는 것과 같게)
@@ -340,10 +377,19 @@ static void mc_key(bool upKey, Conf c) {
     bool up = upKey ? (st != 1) : (st == 2);
     fprintf(stderr, "Ctrl+%s → %s 스와이프\n", upKey ? "↑" : "↓", up ? "위" : "아래");
     send_v(up);
+    if (st == 0) gMcOpenedAt = now_s();
+}
+// Esc: 우리가 연 Mission Control 이 Esc 로 안 닫힐 때가 있어서, 잠깐 뒤에도 열려 있으면 닫는 스와이프를 보냄
+static void mc_esc(Conf c) {
+    gMcSign = c.mc_sign; gMcSpeed = c.mc_speed; gMcPush = c.mc_push;
+    int st = overlay_state();
+    if (st == 0) return;
+    fprintf(stderr, "Esc → 아직 열려 있어서 %s 스와이프로 닫음\n", st == 1 ? "아래" : "위");
+    send_v(st == 2);
 }
 
-// 진짜 트랙패드 제스처 기록 (값 확인용). 좌우 데스크탑 스와이프 말고 전부, 켤 때마다 처음 120개만.
-static int gRecLeft = 120;
+// 진짜 트랙패드 제스처 기록 (값 확인용, 설정 debug = on 일 때). 좌우 데스크탑 스와이프 말고 전부.
+static int gRecLeft = 0;                                  // 설정 debug = on 이면 켤 때 120개 기록
 static void record_gesture(CGEventRef e) {
     if (gRecLeft <= 0) return;
     int64_t hid = CGEventGetIntegerValueField(e, F_HIDTYPE), motion = CGEventGetIntegerValueField(e, F_MOTION);
@@ -371,6 +417,7 @@ static void swipe_fire(double value) {
     gSwFired = true;
     if (gSwVertical) {                                        // 위아래: 받은 값의 부호 그대로 빠른 신호로
         bool up = value * gTpConf.mc_sign > 0;
+        gMcOpenedAt = now_s();
         dispatch_async(gQueue, ^{ Conf c = read_conf(); gMcSign = c.mc_sign; gMcSpeed = c.mc_speed; gMcPush = c.mc_push; send_v(up); });
         return;
     }
@@ -422,6 +469,10 @@ static CGEventRef tap_cb(CGEventTapProxy proxy, CGEventType type, CGEventRef e, 
     int64_t kc = CGEventGetIntegerValueField(e, kCGKeyboardEventKeycode);
     int desktop = desktop_of(kc);
     bool vkey = kc == 126 || kc == 125;                       // ↑ ↓
+    if (kc == 53 && type == kCGEventKeyDown && now_s() - gMcOpenedAt < 120) {   // Esc (최근에 우리가 Mission Control 을 열었을 때만)
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 150 * NSEC_PER_MSEC), gQueue, ^{ mc_esc(read_conf()); });
+        return e;                                             // Esc 자체는 그대로 통과
+    }
     if (kc != 123 && kc != 124 && !desktop && !vkey) return e;   // ← → ↑ ↓ 숫자 말고는 그냥 통과
     CGEventFlags f = CGEventGetFlags(e);
     const CGEventFlags others = kCGEventFlagMaskCommand | kCGEventFlagMaskShift | kCGEventFlagMaskAlternate;
@@ -455,6 +506,8 @@ static CGEventRef tap_cb(CGEventTapProxy proxy, CGEventType type, CGEventRef e, 
 void engine_init(const char *confPath) {
     snprintf(gConf, sizeof gConf, "%s", confPath);
     read_conf();
+    FILE *f = fopen(gConf, "r");                              // debug = on 이면 제스처 값 기록
+    if (f) { char line[256]; while (fgets(line, sizeof line, f)) if (strncmp(line, "debug = on", 10) == 0) gRecLeft = 120; fclose(f); }
     CGSMainConnectionID();                                    // 연결을 미리 열어 둠 (처음 한 번 35ms)
     gQueue = dispatch_queue_create("missionslider", DISPATCH_QUEUE_SERIAL);
 }
