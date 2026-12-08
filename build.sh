@@ -1,6 +1,6 @@
 #!/bin/bash
-# Mission Slider.app 빌드 → dist/MissionSlider.zip (압축을 풀면 Mission Slider.app)
-# zip 이름에 버전을 안 넣어서 releases/latest/download/MissionSlider.zip 주소가 항상 최신을 가리킴
+# Mission Slider.app 빌드 → dist/MissionSlider.dmg (열면 앱 + 응용 프로그램 바로가기), dist/MissionSlider.zip (터미널 설치용)
+# 파일 이름에 버전을 안 넣어서 releases/latest/download/... 주소가 항상 최신을 가리킴
 # 서명: 키체인에 "Mission Slider Signing" 인증서가 있으면 그걸로, 없으면 임시 서명(ad-hoc).
 #   같은 인증서로 서명한 버전끼리는 손쉬운 사용 권한이 그대로 유지됨. 임시 서명은 빌드할 때마다 권한을 다시 켜야 함.
 set -euo pipefail
@@ -35,12 +35,22 @@ PL
 xattr -cr "$APP"   # 확장 속성이 붙어 있으면 서명이 거부됨
 ID="Mission Slider Signing"
 if security find-identity -p codesigning 2>/dev/null | grep -q "\"$ID\""; then
+  SIGN_ID="$ID"
   codesign --force --sign "$ID" --identifier com.missionslider.app "$APP"
   echo "서명: $ID"
 else
+  SIGN_ID="-"
   codesign --force --sign - --identifier com.missionslider.app "$APP"
   echo "서명: 임시(ad-hoc) — 빌드할 때마다 손쉬운 사용 권한을 다시 켜야 함"
 fi
 codesign --verify "$APP"
 ditto -c -k --keepParent "$APP" "dist/MissionSlider.zip"
+# dmg: 열면 Finder 창에 앱과 "Applications" 바로가기가 보여서 끌어다 놓으면 설치됨
+mkdir -p "$WORK/dmg"
+ditto "$APP" "$WORK/dmg/Mission Slider.app"
+ln -s /Applications "$WORK/dmg/Applications"
+hdiutil create -quiet -volname "Mission Slider" -srcfolder "$WORK/dmg" -fs HFS+ -format UDZO -ov "$WORK/MissionSlider.dmg"
+codesign --force --sign "$SIGN_ID" "$WORK/MissionSlider.dmg" 2>/dev/null || true
+cp "$WORK/MissionSlider.dmg" dist/
 echo "만듦: dist/MissionSlider.zip (버전 $VER)"
+echo "만듦: dist/MissionSlider.dmg"

@@ -4,4 +4,4 @@ set -euo pipefail
 cd "$(dirname "$0")"
 VER=$(cat VERSION)
 ./build.sh
-gh release create "v$VER" "dist/MissionSlider.zip" --title "Mission Slider $VER" --generate-notes
+gh release create "v$VER" dist/MissionSlider.dmg dist/MissionSlider.zip --title "Mission Slider $VER" --generate-notes

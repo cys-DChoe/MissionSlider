@@ -27,13 +27,15 @@ open "/Applications/Mission Slider.app"
 - `xattr` 줄은 "인터넷에서 받은 파일" 표시를 지워서 macOS 확인 창을 건너뜁니다. 코드를 직접 확인하고 믿을 때만 쓰세요.
 - 업데이트도 같은 명령입니다. 먼저 메뉴 막대 아이콘 → **Mission Slider 종료** 를 누른 뒤 실행하세요.
 
-### 방법 2. 직접 받아서 열기 (비개발자용)
-1. [Releases](../../releases/latest) 에서 `MissionSlider.zip` 을 받아 더블클릭해서 압축을 풉니다.
-2. 나온 `Mission Slider.app` 을 **응용 프로그램** 폴더로 끌어다 놓습니다.
-3. 앱을 더블클릭하면 "'Mission Slider.app'을(를) 열지 않음" 창이 뜹니다. **완료** 를 누르세요. (휴지통으로 이동 ❌)
+### 방법 2. 직접 받아서 설치 (비개발자용)
+1. [Releases](../../releases/latest) 에서 **`MissionSlider.dmg`** 를 받아 더블클릭합니다.
+2. 열린 창에서 `Mission Slider` 를 옆의 **Applications** 폴더로 끌어다 놓습니다. (크롬 설치하는 것과 같음)
+3. 응용 프로그램 폴더에서 `Mission Slider` 를 더블클릭하면 "'Mission Slider.app'을(를) 열지 않음" 창이 뜹니다.
+   **완료** 를 누르세요. (휴지통으로 이동 ❌)
 4. 시스템 설정 → **개인정보 보호 및 보안** → 맨 아래 "Mission Slider.app이(가) 차단되었습니다" 옆 **그래도 열기** → 암호나 Touch ID 입력.
 5. 앱을 다시 열고, 한 번 더 묻는 창에서 **열기** 를 누릅니다. 이후로는 안 묻습니다.
-- 업데이트: 메뉴 막대 아이콘 → **Mission Slider 종료** → 새 zip 을 받아 응용 프로그램 폴더의 앱을 바꿔치기. (3~5번을 한 번 더 해야 할 수 있음)
+6. 바탕화면(Finder 사이드바)의 `Mission Slider` 디스크는 꺼내도 됩니다.
+- 업데이트: 메뉴 막대 아이콘 → **Mission Slider 종료** → 새 dmg 를 받아 같은 방법으로 끌어다 놓고 "대치" 선택. (3~5번을 한 번 더 해야 할 수 있음)
 
 ### 공통: 처음 실행 후
 1. **손쉬운 사용** 권한 창이 뜨면 시스템 설정에서 `Mission Slider` 를 켭니다. 켜면 2초 안에 알아서 시작합니다.
@@ -74,7 +76,7 @@ Mission Slider 는 `Ctrl+←/→` 와 `Ctrl+숫자` 만 받습니다. 다른 키
 ## 직접 빌드하기
 ```bash
 xcode-select --install   # 처음 한 번
-./build.sh               # → dist/MissionSlider.zip
+./build.sh               # → dist/MissionSlider.dmg, dist/MissionSlider.zip
 ```
 키체인에 `Mission Slider Signing` 인증서가 없으면 임시 서명으로 만들어지고, 그때는 빌드할 때마다 손쉬운 사용 권한을 다시 켜야 합니다.
 
