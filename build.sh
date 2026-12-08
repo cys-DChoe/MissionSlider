@@ -1,12 +1,12 @@
 #!/bin/bash
-# Mission Slider.app 빌드 → dist/MissionSlider.dmg (열면 앱 + 응용 프로그램 바로가기), dist/MissionSlider.zip (터미널 설치용)
+# Mission Slider.app 빌드 → dist/MissionSlider.dmg (열면 앱 + Applications 바로가기)
 # 파일 이름에 버전을 안 넣어서 releases/latest/download/... 주소가 항상 최신을 가리킴
 # 서명: 키체인에 "Mission Slider Signing" 인증서가 있으면 그걸로, 없으면 임시 서명(ad-hoc).
 #   같은 인증서로 서명한 버전끼리는 손쉬운 사용 권한이 그대로 유지됨. 임시 서명은 빌드할 때마다 권한을 다시 켜야 함.
 set -euo pipefail
 cd "$(dirname "$0")"
 VER=$(cat VERSION)
-# iCloud 로 동기화되는 폴더 안에서는 Finder 정보가 붙어 서명이 깨져서, 임시 폴더에서 만든 뒤 zip 만 가져옴
+# iCloud 로 동기화되는 폴더 안에서는 Finder 정보가 붙어 서명이 깨져서, 임시 폴더에서 만든 뒤 dmg 만 가져옴
 WORK=$(mktemp -d); trap 'rm -rf "$WORK"' EXIT
 APP="$WORK/Mission Slider.app"
 rm -rf dist && mkdir -p dist "$APP/Contents/MacOS" "$APP/Contents/Resources"
@@ -44,7 +44,6 @@ else
   echo "서명: 임시(ad-hoc) — 빌드할 때마다 손쉬운 사용 권한을 다시 켜야 함"
 fi
 codesign --verify "$APP"
-ditto -c -k --keepParent "$APP" "dist/MissionSlider.zip"
 # dmg: 열면 Finder 창에 앱과 "Applications" 바로가기가 보여서 끌어다 놓으면 설치됨
 if [ -x tools/.venv/bin/dmgbuild ]; then
   # 화살표 배경 + 아이콘 위치까지 잡은 dmg
@@ -58,5 +57,4 @@ else
 fi
 codesign --force --sign "$SIGN_ID" "$WORK/MissionSlider.dmg" 2>/dev/null || true
 cp "$WORK/MissionSlider.dmg" dist/
-echo "만듦: dist/MissionSlider.zip (버전 $VER)"
-echo "만듦: dist/MissionSlider.dmg"
+echo "만듦: dist/MissionSlider.dmg (버전 $VER)"

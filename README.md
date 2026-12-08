@@ -19,8 +19,10 @@ Mission Slider 는 이 키를 대신 받아서 **바로(약 0.05초) 또는 짧�
 
 ### 방법 1. 터미널 (개발자용)
 ```bash
-curl -L -o /tmp/MissionSlider.zip https://github.com/cys-DChoe/MissionSlider/releases/latest/download/MissionSlider.zip
-ditto -x -k /tmp/MissionSlider.zip /Applications
+curl -L -o /tmp/MissionSlider.dmg https://github.com/cys-DChoe/MissionSlider/releases/latest/download/MissionSlider.dmg
+hdiutil attach -quiet -nobrowse -mountpoint /tmp/ms-dmg /tmp/MissionSlider.dmg
+rm -rf "/Applications/Mission Slider.app" && ditto "/tmp/ms-dmg/Mission Slider.app" "/Applications/Mission Slider.app"
+hdiutil detach -quiet /tmp/ms-dmg
 xattr -dr com.apple.quarantine "/Applications/Mission Slider.app" 2>/dev/null
 open "/Applications/Mission Slider.app"
 ```
@@ -76,7 +78,7 @@ Mission Slider 는 `Ctrl+←/→` 와 `Ctrl+숫자` 만 받습니다. 다른 키
 ## 직접 빌드하기
 ```bash
 xcode-select --install   # 처음 한 번
-./build.sh               # → dist/MissionSlider.dmg, dist/MissionSlider.zip
+./build.sh               # → dist/MissionSlider.dmg
 ```
 키체인에 `Mission Slider Signing` 인증서가 없으면 임시 서명으로 만들어지고, 그때는 빌드할 때마다 손쉬운 사용 권한을 다시 켜야 합니다.
 
