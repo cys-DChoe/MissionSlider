@@ -148,7 +148,7 @@ static NSImage *make_icon(void) {
     [v addSubview:self.slider];
     NSMenuItem *sv = [[NSMenuItem alloc] init]; sv.view = v; [m addItem:sv];
     [m addItem:NSMenuItem.separatorItem];
-    self.mReverse = [self add:m title:@"방향 반대로 (스와이프처럼)" action:@selector(toggleReverse:) tag:0];
+    self.mReverse = [self add:m title:@"트랙패드 방향 반대로" action:@selector(toggleReverse:) tag:0];
     self.mTrackpad = [self add:m title:@"트랙패드 스와이프에도 적용" action:@selector(toggleTrackpad:) tag:0];
     self.mPause   = [self add:m title:@"잠시 끄기" action:@selector(togglePause:) tag:0];
     [m addItem:NSMenuItem.separatorItem];

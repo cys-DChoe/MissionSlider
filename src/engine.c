@@ -14,6 +14,14 @@
 #include <stdio.h>
 #include <stdatomic.h>
 #include <signal.h>
+#include <sys/time.h>
+
+// 로그 한 줄마다 앞에 시각(시:분:초.밀리초)을 붙임 — "느렸던 그때" 를 찾기 위해
+static void log_ts(FILE *f) {
+    struct timeval tv; gettimeofday(&tv, NULL); struct tm tm; localtime_r(&tv.tv_sec, &tm);
+    fprintf(f, "%02d-%02d %02d:%02d:%02d.%03d ", tm.tm_mon + 1, tm.tm_mday, tm.tm_hour, tm.tm_min, tm.tm_sec, (int)(tv.tv_usec / 1000));
+}
+#define LOG(...) do { log_ts(stderr); fprintf(stderr, __VA_ARGS__); } while (0)
 
 enum { F_TYPE = 55, F_HIDTYPE = 110, F_MOTION = 123, F_PROGRESS = 124, F_POSX = 125, F_POSY = 126,
        F_VELX = 129, F_VELY = 130, F_PHASE = 132, F_PHASE2 = 134, F_ZOOMY = 138, F_SRC = 169,
@@ -222,23 +230,58 @@ static void send3(bool right) {
 }
 
 // 설정대로 한 칸 넘김
+// slide_speed → 슬라이드에 걸리는 시간(초). 메뉴 슬라이더(app.m)와 같은 표 — 영상으로 잰 값
+static double slide_time(double v) {
+    static const double kT[] = { 0.09, 0.12, 0.15, 0.16, 0.23, 0.32, 0.36, 0.41, 0.44, 0.50 };
+    static const double kV[] = { 43,   41,   40.3, 40,   35,   30,   25,   20,   15,   10   };
+    if (v >= kV[0]) return kT[0];
+    for (int i = 1; i < 10; i++) if (v >= kV[i]) return kT[i-1] + (kT[i] - kT[i-1]) * (kV[i-1] - v) / (kV[i-1] - kV[i]);
+    return kT[9];
+}
+// 마지막으로 보낸 슬라이드가 화면에서 끝나는 시각. 이 전에 Ctrl+숫자가 또 오면 즉시로 넘김
+// (애니메이션 도중에 새 스와이프가 들어오면 Dock 이 앞 애니메이션을 끌고 가서 기본 속도처럼 느려 보였음)
+static double gBusyUntil = 0;
+static void mark_slide(double vel) { gBusyUntil = now_s() + slide_time(vel) + 0.05; }
 static void step(bool right, Conf c) {
     if (c.mode == 2) { gPush = c.slide_push; gVel = c.slide_speed; } else { gPush = 0.001; gVel = 9999.0; }
     do_switch(right);
+    if (c.mode == 2) mark_slide(gVel);
 }
 
 // Ctrl+숫자: 목표 데스크탑까지 한 칸씩 이어서 넘김.
 // 칸 사이는 잠깐 기다리는데(jump_gap), 이때 큐를 막지 않아서 다른 키가 바로 끼어들 수 있음.
 // 새 키가 들어오면 gGen 이 바뀌어서 이전 이동은 그 자리에서 멈춤.
 static uint64_t gGen = 0;
-// 실제 위치(예상 위치 말고 macOS 가 알려 주는 값)를 로그에 남김 — 결과 확인용
-static void log_result(CFIndex from, CFIndex target, const char *how) {
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 1500 * NSEC_PER_MSEC), gQueue, ^{
-        double keep = gPredTime; gPredTime = 0;               // 예상 위치를 잠깐 끄고 진짜 위치를 읽음
-        CFIndex idx, n, desk[16]; int nd; bool ok = space_state(&idx, &n, desk, &nd);
-        gPredTime = keep;
-        fprintf(stderr, "jump %s: %ld → 목표 %ld, 실제 %ld %s\n", how, (long)from, (long)target, ok ? (long)idx : -1L,
-                ok && idx == target ? "OK" : "틀림");
+static int overlay_state(void);
+static void jump_step(uint64_t gen, int desktop, int tries);
+// 진짜 위치(예상 위치 말고 macOS 가 알려 주는 값)
+static CFIndex real_idx(void) {
+    double keep = gPredTime; gPredTime = 0;
+    CFIndex idx, n, desk[16]; int nd; bool ok = space_state(&idx, &n, desk, &nd);
+    gPredTime = keep;
+    return ok ? idx : -1;
+}
+// 도착 확인: 마지막 신호 1초 뒤와 1.2초 뒤에 진짜 위치를 두 번 읽음.
+// 두 번 다 같은 엉뚱한 칸이면(= 중간 신호가 빠져서 덜 감) 남은 거리만 다시 보냄. 최대 2번.
+// 그사이 다른 키·스와이프가 들어왔거나 Mission Control 이 열려 있으면 손대지 않음.
+#define VERIFY_MS 1000
+#define VERIFY_GAP_MS 200
+#define MAX_FIX 2
+static void verify_jump(uint64_t gen, int desktop, CFIndex target, int tries) {
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, VERIFY_MS * NSEC_PER_MSEC), gQueue, ^{
+        if (gen != gGen) return;
+        CFIndex a = real_idx();
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, VERIFY_GAP_MS * NSEC_PER_MSEC), gQueue, ^{
+            if (gen != gGen) { LOG("Ctrl+%d 확인 그만둠 (다른 입력이 들어옴)\n", desktop % 10); return; }
+            CFIndex b = real_idx();
+            if (a == target && b == target) { LOG("Ctrl+%d 도착 OK (칸 %ld)%s\n", desktop % 10, (long)target, tries ? " — 보정해서 맞춤" : ""); return; }
+            if (a != b || b < 0) { LOG("Ctrl+%d 위치가 아직 바뀌는 중 (%ld → %ld), 보정 안 함\n", desktop % 10, (long)a, (long)b); return; }
+            if (tries >= MAX_FIX) { LOG("Ctrl+%d 목표 칸 %ld 인데 칸 %ld 에 멈춤 — 보정 %d번 해도 안 됨\n", desktop % 10, (long)target, (long)b, tries); return; }
+            if (overlay_state() != 0) { LOG("Ctrl+%d Mission Control 이 열려 있어서 보정 안 함\n", desktop % 10); return; }
+            LOG("Ctrl+%d 목표 칸 %ld 인데 칸 %ld 에 멈춤 → 다시 보냄\n", desktop % 10, (long)target, (long)b);
+            gPredTime = 0;                                    // 예상 위치는 버리고 진짜 위치에서 다시 계산
+            jump_step(gen, desktop, tries + 1);
+        });
     });
 }
 
@@ -260,36 +303,43 @@ static void jump_oneshot(bool right, CFIndex dist, Conf c) {
     }
 }
 
-static void jump_step(uint64_t gen, int desktop) {
+static void jump_step(uint64_t gen, int desktop, int tries) {
     if (gen != gGen) return;
     CFIndex idx, n, desk[16]; int nd;
     if (!space_state(&idx, &n, desk, &nd) || desktop > nd) return;
     CFIndex target = desk[desktop - 1];
-    if (idx == target) return;
+    if (idx == target) { if (!tries) LOG("Ctrl+%d 이미 그 칸 (%ld)\n", desktop % 10, (long)idx); return; }
     Conf c = read_conf();
     CFIndex dist = labs((long)(target - idx));
+    double left = gBusyUntil - now_s();
+    bool busy = c.mode == 2 && left > 0;
+    if (busy) c.mode = 0;                                     // 앞 슬라이드가 아직 도는 중 → 이번 이동은 즉시로
+    LOG("Ctrl+%d%s: 칸 %ld → %ld (%ld칸)%s\n", desktop % 10, tries ? " 보정" : "", (long)idx, (long)target, (long)dist,
+        busy ? " — 앞 슬라이드 도는 중이라 즉시로" : "");
     if (c.jump == 2 && dist > 1) {
         // 한 번에: 중간 칸들은 애니메이션 없는 즉시 신호를 쉬지 않고 이어 보내고,
         // 마지막 한 칸만 설정한 방식(slide 등)으로 보냄 → 목표로 바로 미끄러져 들어감
         bool right = target > idx;
         gPush = 0.001; gVel = 9999.0;
         for (CFIndex i = 0; i < dist - 1; i++) { send3(right); usleep((useconds_t)(c.fast_gap * 1000)); }
-        if (c.mode == 2) { gPush = c.slide_push; gVel = c.slide_speed; } else { gPush = 0.001; gVel = 9999.0; }
+        // 마지막 칸 슬라이드는 칸 수만큼 빠르게 보냄 → 2칸이면 속도 2배 (여러 칸이어도 한 칸 넘길 때처럼 짧게 보이게)
+        if (c.mode == 2) { gPush = c.slide_push; gVel = c.slide_speed * (double)dist; } else { gPush = 0.001; gVel = 9999.0; }
         send3(right);
+        if (c.mode == 2) mark_slide(c.slide_speed);
         gPredIdx = target; gPredCount = n; gPredTime = now_s();
-        log_result(idx, target, "한번에");
+        verify_jump(gen, desktop, target, tries);
         return;
     }
     if (c.jump == 1 && dist > 1) {
         jump_oneshot(target > idx, dist, c);
         gPredIdx = target; gPredCount = n; gPredTime = now_s();
-        log_result(idx, target, "한번에");
+        verify_jump(gen, desktop, target, tries);
         return;
     }
     step(target > idx, c);
     if (dist > 1)
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(c.jump_gap * 1e6)), gQueue, ^{ jump_step(gen, desktop); });
-    else log_result(-1, target, "한칸씩");
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(c.jump_gap * 1e6)), gQueue, ^{ jump_step(gen, desktop, tries); });
+    else verify_jump(gen, desktop, target, tries);
 }
 
 static int desktop_of(int64_t kc) {   // 숫자 키 → 데스크탑 번호 (0 은 10번)
@@ -369,7 +419,7 @@ static void debug_snapshot(const char *why) {
     CFTypeRef fa = NULL; pid_t fpid = 0;
     if (AXUIElementCopyAttributeValue(sys, kAXFocusedApplicationAttribute, &fa) == kAXErrorSuccess && fa) { AXUIElementGetPid(fa, &fpid); CFRelease(fa); }
     CFRelease(sys);
-    fprintf(stderr, "snap[%s] focused pid=%d dock pid=%d\n", why, fpid, dock_pid());
+    LOG("snap[%s] focused pid=%d dock pid=%d\n", why, fpid, dock_pid());
     CFArrayRef list = CGWindowListCopyWindowInfo(kCGWindowListOptionOnScreenOnly, kCGNullWindowID);
     if (!list) return;
     for (CFIndex i = 0; i < CFArrayGetCount(list); i++) {
@@ -378,7 +428,7 @@ static void debug_snapshot(const char *why) {
         if (layer == 0 || layer == 25) continue;              // 일반 창, 메뉴 막대 아이콘은 빼고
         char owner[64] = ""; CFStringRef ow = CFDictionaryGetValue(w, kCGWindowOwnerName); if (ow) CFStringGetCString(ow, owner, sizeof owner, kCFStringEncodingUTF8);
         CGRect r = CGRectZero; CFDictionaryRef bd = CFDictionaryGetValue(w, kCGWindowBounds); if (bd) CGRectMakeWithDictionaryRepresentation(bd, &r);
-        fprintf(stderr, "  win owner=%s layer=%d %.0fx%.0f\n", owner, layer, r.size.width, r.size.height);
+        LOG("  win owner=%s layer=%d %.0fx%.0f\n", owner, layer, r.size.width, r.size.height);
     }
     CFRelease(list);
 }
@@ -405,7 +455,7 @@ static int overlay_state(void) {
     CFRelease(list);
     int st = gModern ? (full19 == 0 ? 0 : (bar14 > 0 ? 1 : 2))
                      : (d18 == 0 ? 0 : (d20 > d18 ? 1 : 2));
-    if (gDebug) fprintf(stderr, "overlay → %s\n", st == 0 ? "없음" : st == 1 ? "Mission Control" : "앱 Exposé");
+    if (gDebug) LOG("overlay → %s\n", st == 0 ? "없음" : st == 1 ? "Mission Control" : "앱 Exposé");
     return st;
 }
 // Ctrl+↑ / Ctrl+↓: 열려 있으면 닫고, 아니면 엶 (트랙패드에서 반대로 쓸면 닫히는 것과 같게)
@@ -413,7 +463,7 @@ static void mc_key(bool upKey, Conf c) {
     gMcSign = c.mc_sign; gMcSpeed = c.mc_speed; gMcPush = c.mc_push;
     int st = overlay_state();
     bool up = upKey ? (st != 1) : (st == 2);
-    fprintf(stderr, "Ctrl+%s → %s 스와이프\n", upKey ? "↑" : "↓", up ? "위" : "아래");
+    LOG("Ctrl+%s → %s 스와이프\n", upKey ? "↑" : "↓", up ? "위" : "아래");
     send_v(up);
     if (st == 0) gMcOpenedAt = now_s();
 }
@@ -424,7 +474,7 @@ static void record_gesture(CGEventRef e) {
     int64_t hid = CGEventGetIntegerValueField(e, F_HIDTYPE), motion = CGEventGetIntegerValueField(e, F_MOTION);
     if (hid == DOCKSWIPE && motion == 1) return;
     gRecLeft--;
-    fprintf(stderr, "rec hid=%lld motion=%lld phase=%lld/%lld prog=%.4f posx=%.4f posy=%.4f velx=%.2f vely=%.2f mask=%lld f135=%lld zoomy=%.2f\n",
+    LOG("rec hid=%lld motion=%lld phase=%lld/%lld prog=%.4f posx=%.4f posy=%.4f velx=%.2f vely=%.2f mask=%lld f135=%lld zoomy=%.2f\n",
             hid, motion, CGEventGetIntegerValueField(e, F_PHASE), CGEventGetIntegerValueField(e, F_PHASE2),
             CGEventGetDoubleValueField(e, F_PROGRESS),
             CGEventGetDoubleValueField(e, F_POSX), CGEventGetDoubleValueField(e, F_POSY),
@@ -447,11 +497,11 @@ static void swipe_fire(double value) {
     if (gSwVertical) {                                        // 위아래: 받은 값의 부호 그대로 빠른 신호로
         bool up = value * gTpConf.mc_sign > 0;
         gMcOpenedAt = now_s();
-        dispatch_async(gQueue, ^{ Conf c = read_conf(); gMcSign = c.mc_sign; gMcSpeed = c.mc_speed; gMcPush = c.mc_push; send_v(up); });
+        dispatch_async(gQueue, ^{ gGen++; Conf c = read_conf(); gMcSign = c.mc_sign; gMcSpeed = c.mc_speed; gMcPush = c.mc_push; send_v(up); });
         return;
     }
     bool right = value * gNat > 0;                            // '자연스러운 스크롤' 설정까지 맞춰서 실제 방향으로
-    dispatch_async(gQueue, ^{ gGen++; step(right, read_conf()); });
+    dispatch_async(gQueue, ^{ gGen++; Conf c = read_conf(); step(c.reverse ? !right : right, c); });   // 메뉴 "방향 반대로" 는 트랙패드에만
 }
 static CGEventRef trackpad(CGEventRef e) {
     int64_t et = CGEventGetIntegerValueField(e, F_TYPE);
@@ -507,7 +557,7 @@ static CGEventRef tap_cb(CGEventTapProxy proxy, CGEventType type, CGEventRef e, 
                 if (st == 0) { gEscSwallowed = false; return e; }
                 gEscSwallowed = true;
                 dispatch_async(gQueue, ^{ Conf c = read_conf(); gMcSign = c.mc_sign; gMcSpeed = c.mc_speed; gMcPush = c.mc_push;
-                                          if (gDebug) fprintf(stderr, "Esc → 빠르게 닫음\n"); send_v(st == 2); });
+                                          if (gDebug) LOG("Esc → 빠르게 닫음\n"); send_v(st == 2); });
                 return NULL;
             }
             if (gEscSwallowed) { gEscSwallowed = false; return NULL; }   // 막은 Esc 의 keyUp 도 막음
@@ -524,17 +574,17 @@ static CGEventRef tap_cb(CGEventTapProxy proxy, CGEventType type, CGEventRef e, 
     if (vkey) {
         if (type == kCGEventKeyDown && !CGEventGetIntegerValueField(e, kCGKeyboardEventAutorepeat)) {
             bool upKey = kc == 126;
-            dispatch_async(gQueue, ^{ mc_key(upKey, read_conf()); });
+            dispatch_async(gQueue, ^{ gGen++; mc_key(upKey, read_conf()); });
         }
         return NULL;
     }
     if (desktop > gKeys && desktop > desktop_count()) return e;   // keys 번까지는 항상 받음, 그 위는 데스크탑이 있을 때만
     if (type == kCGEventKeyDown) {
         uint64_t gen = ++gGen;                                // 진행 중인 숫자 이동은 여기서 멈춤
-        if (desktop) dispatch_async(gQueue, ^{ jump_step(gen, desktop); });
+        if (desktop) dispatch_async(gQueue, ^{ jump_step(gen, desktop, 0); });
         else {
             bool key_right = kc == 124;
-            dispatch_async(gQueue, ^{ Conf c = read_conf(); step(c.reverse ? !key_right : key_right, c); });
+            dispatch_async(gQueue, ^{ step(key_right, read_conf()); });
         }
     }
     return NULL;                                              // 원래 Ctrl+←/→, Ctrl+숫자 는 막음
@@ -563,6 +613,6 @@ bool engine_try_start(void) {
     if (!gTap) return false;
     CFRunLoopAddSource(CFRunLoopGetMain(), CFMachPortCreateRunLoopSource(NULL, gTap, 0), kCFRunLoopCommonModes);
     CGEventTapEnable(gTap, true);
-    fprintf(stderr, "권한 확인됨, 시작\n");
+    LOG("권한 확인됨, 시작\n");
     return true;
 }
