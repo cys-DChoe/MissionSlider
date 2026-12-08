@@ -434,6 +434,7 @@ static void debug_snapshot(const char *why) {
 }
 // macOS 27: Mission Control 이 열려 있으면 WindowManager 가 화면 크기 창을 층 19 에, 위쪽 데스크탑 줄을 층 14 에 띄움
 // (기록으로 확인함). 데스크탑 줄이 없으면 앱 Exposé 로 봄.
+static int gOvA = 0, gOvB = 0;                            // 마지막 감지 때 본 창 수 (로그용)
 static int overlay_state(void) {
     debug_snapshot("check");
     CFArrayRef list = CGWindowListCopyWindowInfo(kCGWindowListOptionOnScreenOnly, kCGNullWindowID);
@@ -453,19 +454,36 @@ static int overlay_state(void) {
         if (layer == 19) full19++; else if (layer == 14) bar14++;
     }
     CFRelease(list);
+    gOvA = gModern ? full19 : d18; gOvB = gModern ? bar14 : d20;
     int st = gModern ? (full19 == 0 ? 0 : (bar14 > 0 ? 1 : 2))
                      : (d18 == 0 ? 0 : (d20 > d18 ? 1 : 2));
     if (gDebug) LOG("overlay → %s\n", st == 0 ? "없음" : st == 1 ? "Mission Control" : "앱 Exposé");
     return st;
 }
-// Ctrl+↑ / Ctrl+↓: 열려 있으면 닫고, 아니면 엶 (트랙패드에서 반대로 쓸면 닫히는 것과 같게)
+// 지금 열린 화면: 0 없음, 1 Mission Control, 2 앱 Exposé.
+// 열고 닫는 애니메이션 중에는 창 목록이 늦게 바뀌어서, 0 이면 잠깐 뒤 한 번 더 봄.
+// 그래도 0 인데 우리가 0.8초 안에 열었으면 열린 걸로 봄.
+// (열려 있는데 0 으로 읽고 '위로' 를 한 번 더 보내면 Dock 이 맨 오른쪽 데스크탑으로 느리게 넘어가 버렸음)
+static int gMcOpenedKind = 0;
+static int mc_state(void) {
+    int st = overlay_state();
+    if (st == 0) { usleep(60000); st = overlay_state(); }
+    if (st == 0 && now_s() - gMcOpenedAt < 0.8) st = gMcOpenedKind;
+    return st;
+}
+// Ctrl+↑/↓, 트랙패드 위/아래 공통: 열려 있으면 닫고, 아니면 엶.
+// Mission Control 에서 한 번 더 위로(Ctrl+↑ 또는 위로 쓸기) 하면 닫힘 — 다시 위로 보내지 않음
+static void mc_toggle(bool upDir, const char *src) {
+    int st = mc_state();
+    bool up = upDir ? (st != 1) : (st == 2);
+    LOG("%s → 지금 %s (창 %d/%d) → %s 스와이프\n", src, st == 0 ? "닫힘" : st == 1 ? "Mission Control" : "앱 Exposé",
+        gOvA, gOvB, up ? "위" : "아래");
+    send_v(up);
+    if (st == 0) { gMcOpenedAt = now_s(); gMcOpenedKind = up ? 1 : 2; } else gMcOpenedAt = -1000;
+}
 static void mc_key(bool upKey, Conf c) {
     gMcSign = c.mc_sign; gMcSpeed = c.mc_speed; gMcPush = c.mc_push;
-    int st = overlay_state();
-    bool up = upKey ? (st != 1) : (st == 2);
-    LOG("Ctrl+%s → %s 스와이프\n", upKey ? "↑" : "↓", up ? "위" : "아래");
-    send_v(up);
-    if (st == 0) gMcOpenedAt = now_s();
+    mc_toggle(upKey, upKey ? "Ctrl+↑" : "Ctrl+↓");
 }
 // 진짜 트랙패드 제스처 기록 (값 확인용, 설정 debug = on 일 때). 좌우 데스크탑 스와이프 말고 전부.
 static int gRecLeft = 0;                                  // 설정 debug = on 이면 켤 때 120개 기록
@@ -496,8 +514,8 @@ static void swipe_fire(double value) {
     gSwFired = true;
     if (gSwVertical) {                                        // 위아래: 받은 값의 부호 그대로 빠른 신호로
         bool up = value * gTpConf.mc_sign > 0;
-        gMcOpenedAt = now_s();
-        dispatch_async(gQueue, ^{ gGen++; Conf c = read_conf(); gMcSign = c.mc_sign; gMcSpeed = c.mc_speed; gMcPush = c.mc_push; send_v(up); });
+        dispatch_async(gQueue, ^{ gGen++; Conf c = read_conf(); gMcSign = c.mc_sign; gMcSpeed = c.mc_speed; gMcPush = c.mc_push;
+                                  mc_toggle(up, up ? "위로 쓸기" : "아래로 쓸기"); });
         return;
     }
     bool right = value * gNat > 0;                            // '자연스러운 스크롤' 설정까지 맞춰서 실제 방향으로
@@ -557,7 +575,7 @@ static CGEventRef tap_cb(CGEventTapProxy proxy, CGEventType type, CGEventRef e, 
                 if (st == 0) { gEscSwallowed = false; return e; }
                 gEscSwallowed = true;
                 dispatch_async(gQueue, ^{ Conf c = read_conf(); gMcSign = c.mc_sign; gMcSpeed = c.mc_speed; gMcPush = c.mc_push;
-                                          if (gDebug) LOG("Esc → 빠르게 닫음\n"); send_v(st == 2); });
+                                          if (gDebug) LOG("Esc → 빠르게 닫음\n"); send_v(st == 2); gMcOpenedAt = -1000; });
                 return NULL;
             }
             if (gEscSwallowed) { gEscSwallowed = false; return NULL; }   // 막은 Esc 의 keyUp 도 막음
