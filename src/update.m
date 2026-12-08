@@ -1,5 +1,5 @@
 // 자동 업데이트 (보통 Mac 앱들이 쓰는 방식처럼 "뒤에서 받아 두고, 나중에 설치")
-// 1) 시작 20초 뒤와 하루마다 GitHub API 로 최신 릴리스 버전을 읽음
+// 1) 시작 10초 뒤와 하루마다 GitHub API 로 최신 릴리스 버전을 읽음
 // 2) 지금보다 새것이면 macOS 버전에 맞는 dmg 를 받아서, 앱 옆에 숨김 이름(.Mission Slider.update.app)으로 꺼내 둠
 // 3) 꺼낸 앱이 지금 앱과 같은 인증서("Mission Slider Signing")로 서명됐는지 확인 — 아니면 버림
 // 4) 설치 시점: 메뉴 "업데이트 설치" 를 누를 때(바로 다시 켬), 앱을 끌 때(끈 뒤 바꿔 끼움), 다음에 켤 때(켜자마자 바꿔 끼우고 다시 켬)
@@ -10,7 +10,7 @@
 #include "update.h"
 
 static NSString *const kAPI = @"https://api.github.com/repos/cys-DChoe/MissionSlider/releases/latest";
-static const NSTimeInterval kFirstDelay = 20, kInterval = 24 * 3600;
+static const NSTimeInterval kFirstDelay = 10, kInterval = 24 * 3600;
 static BOOL (*gAutoOn)(void);
 static void (^gChanged)(void);
 static BOOL gBusy;                                            // 확인·받기가 겹치지 않게 (메인 스레드에서만 바꿈)

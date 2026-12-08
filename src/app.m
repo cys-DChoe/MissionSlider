@@ -251,7 +251,7 @@ static NSImage *make_icon(void) {
 }
 // Mission Control(Ctrl+↑)·앱 Exposé(Ctrl+↓) 빠르게 — 엔진이 빠른 위아래 스와이프 신호를 보냄. 트랙패드는 "트랙패드 스와이프에도 적용"이 켜져 있을 때.
 - (void)toggleFastMC:(NSMenuItem *)it { set_conf(@"mission_control", conf_on(@"mission_control", NO) ? @"off" : @"on"); }
-// 자동 업데이트: 켜져 있으면 시작 20초 뒤와 하루마다 새 버전을 확인해서 받아 둠.
+// 자동 업데이트: 켜져 있으면 시작 10초 뒤와 하루마다 새 버전을 확인해서 받아 둠.
 // 받아 둔 건 메뉴의 "업데이트 설치" 를 누르거나, 앱을 끄거나, 다음에 켤 때 설치됨
 - (void)toggleAutoUpdate:(NSMenuItem *)it { set_conf(@"auto_update", auto_update_on() ? @"off" : @"on"); }
 - (void)checkUpdate:(NSMenuItem *)it { updater_check_now(); }
