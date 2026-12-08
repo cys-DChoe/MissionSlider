@@ -1,5 +1,5 @@
-// Mission Slider Engine — 뒤에서 항상 켜져 있으면서 Ctrl+←/→, Ctrl+숫자 를 직접 받아 데스크탑을 바로 넘김 (macOS 27용)
-// 실행: instaspaced  (손쉬운 사용 권한 필요)
+// Mission Slider 엔진 — 앱 안에서 돌면서 Ctrl+←/→, Ctrl+숫자 를 직접 받아 데스크탑을 바로 넘김 (macOS 27용)
+// 손쉬운 사용 권한이 필요함 (Mission Slider.app 에 줌)
 // 원리: 아주 빠른 트랙패드 스와이프를 흉내 낸 이벤트를 보냄.
 // 이벤트 필드와 IOHID 데이터 구조는 joshuarli/iss (0BSD) 를 참고함.
 #include <ApplicationServices/ApplicationServices.h>
@@ -134,7 +134,7 @@ static CGEventRef make(int phase, bool right) {
 }
 
 
-// 설정 파일 (~/Tools/instaspace/instaspace.conf) — 키 누를 때마다 읽어서 바로 적용
+// 설정 파일 (~/Library/Application Support/Mission Slider/config.conf) — 키 누를 때마다 읽어서 바로 적용
 static char gConf[1024];
 static int gKeys = 10, gReverse = 0;
 static void refresh_natural(void);   // 설정의 keys: 이 번호까지 Ctrl+숫자를 항상 받음 (설정 읽을 때마다 갱신)
@@ -343,35 +343,26 @@ static CGEventRef tap_cb(CGEventTapProxy proxy, CGEventType type, CGEventRef e, 
 }
 
 
-// 메뉴 앱이 상태를 보여 줄 수 있게 파일에 남김
-static void write_status(const char *st) {
-    char p[1100]; snprintf(p, sizeof p, "%s/Tools/instaspace/.engine_status", getenv("HOME"));
-    FILE *f = fopen(p, "w"); if (f) { fputs(st, f); fclose(f); }
-}
+// ───────────── 앱(app.m)에서 부르는 함수 ─────────────
+#include "engine.h"
 
-int main(void) {
-    snprintf(gConf, sizeof gConf, "%s/Tools/instaspace/instaspace.conf", getenv("HOME"));
+void engine_init(const char *confPath) {
+    snprintf(gConf, sizeof gConf, "%s", confPath);
     read_conf();
     CGSMainConnectionID();                                    // 연결을 미리 열어 둠 (처음 한 번 35ms)
-    gQueue = dispatch_queue_create("instaspace", DISPATCH_QUEUE_SERIAL);
+    gQueue = dispatch_queue_create("missionslider", DISPATCH_QUEUE_SERIAL);
+}
+
+bool engine_running(void) { return gTap != NULL; }
+
+// 키·트랙패드 탭을 만듦. 손쉬운 사용 권한이 없으면 false (앱이 잠시 뒤 다시 부름)
+bool engine_try_start(void) {
+    if (gTap) return true;
     CGEventMask mask = CGEventMaskBit(kCGEventKeyDown) | CGEventMaskBit(kCGEventKeyUp) | (1ULL << GESTURE) | (1ULL << DOCK);
     gTap = CGEventTapCreate(kCGSessionEventTap, kCGHeadInsertEventTap, kCGEventTapOptionDefault, mask, tap_cb, NULL);
-    if (!gTap) {
-        // 권한이 없으면 macOS 권한 요청 창을 띄우고, 허용될 때까지 2초마다 다시 시도
-        write_status("need-permission");
-        const void *k[] = { kAXTrustedCheckOptionPrompt }; const void *v[] = { kCFBooleanTrue };
-        CFDictionaryRef opt = CFDictionaryCreate(NULL, k, v, 1, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
-        AXIsProcessTrustedWithOptions(opt); CFRelease(opt);
-        fprintf(stderr, "손쉬운 사용 권한을 기다리는 중\n");
-        while (!gTap) {
-            sleep(2);
-            gTap = CGEventTapCreate(kCGSessionEventTap, kCGHeadInsertEventTap, kCGEventTapOptionDefault, mask, tap_cb, NULL);
-        }
-    }
-    fprintf(stderr, "권한 확인됨, 시작\n");
-    write_status("ok");
+    if (!gTap) return false;
     CFRunLoopAddSource(CFRunLoopGetMain(), CFMachPortCreateRunLoopSource(NULL, gTap, 0), kCFRunLoopCommonModes);
     CGEventTapEnable(gTap, true);
-    CFRunLoopRun();
-    return 0;
+    fprintf(stderr, "권한 확인됨, 시작\n");
+    return true;
 }

@@ -1,8 +1,24 @@
-// Mission Slider — 메뉴 막대 아이콘. 설정 파일(~/Tools/instaspace/instaspace.conf)만 고침.
-// 실제 키 처리는 따로 도는 Mission Slider Engine 이 함. 그래서 메뉴를 고쳐 다시 빌드해도 손쉬운 사용 권한을 다시 켤 필요 없음.
+// Mission Slider — 메뉴 막대 앱. 엔진(engine.c)을 같은 프로세스에서 돌리고, 메뉴로 설정 파일을 고침.
+// 설정 파일: ~/Library/Application Support/Mission Slider/config.conf
 #import <Cocoa/Cocoa.h>
+#import <ServiceManagement/ServiceManagement.h>
+#include <ApplicationServices/ApplicationServices.h>
+#include "engine.h"
 
-static NSString *conf_path(void) { return [NSHomeDirectory() stringByAppendingPathComponent:@"Tools/instaspace/instaspace.conf"]; }
+static NSString *conf_dir(void) {
+    return [NSHomeDirectory() stringByAppendingPathComponent:@"Library/Application Support/Mission Slider"];
+}
+static NSString *conf_path(void) { return [conf_dir() stringByAppendingPathComponent:@"config.conf"]; }
+
+// 설정 파일이 없으면 만듦: 예전 설치(~/Tools/instaspace)의 설정이 있으면 그걸 가져오고, 없으면 기본값
+static void ensure_conf(void) {
+    NSFileManager *fm = NSFileManager.defaultManager;
+    if ([fm fileExistsAtPath:conf_path()]) return;
+    [fm createDirectoryAtPath:conf_dir() withIntermediateDirectories:YES attributes:nil error:nil];
+    NSString *old = [NSHomeDirectory() stringByAppendingPathComponent:@"Tools/instaspace/instaspace.conf"];
+    NSString *src = [fm fileExistsAtPath:old] ? old : [NSBundle.mainBundle pathForResource:@"default" ofType:@"conf"];
+    if (src) [fm copyItemAtPath:src toPath:conf_path() error:nil];
+}
 
 // key 줄(주석 말고)의 값을 읽음. 없으면 nil
 static NSString *get_conf(NSString *key) {
@@ -89,7 +105,7 @@ static NSImage *make_icon(void) {
 
 @interface App : NSObject <NSApplicationDelegate, NSMenuDelegate>
 @property (strong) NSStatusItem *item;
-@property (strong) NSMenuItem *mInstant, *mSlide, *mReverse, *mTrackpad, *mPause, *mStatus;
+@property (strong) NSMenuItem *mInstant, *mSlide, *mReverse, *mTrackpad, *mPause, *mStatus, *mLogin;
 @property (strong) NSSlider *slider;
 @property (strong) NSTextField *speedLabel;
 @end
@@ -136,23 +152,36 @@ static NSImage *make_icon(void) {
     self.mTrackpad = [self add:m title:@"트랙패드 스와이프에도 적용" action:@selector(toggleTrackpad:) tag:0];
     self.mPause   = [self add:m title:@"잠시 끄기" action:@selector(togglePause:) tag:0];
     [m addItem:NSMenuItem.separatorItem];
+    self.mLogin   = [self add:m title:@"로그인 시 자동 실행" action:@selector(toggleLogin:) tag:0];
     [self add:m title:@"설정 파일 열기…" action:@selector(openConf:) tag:0];
+    [m addItem:NSMenuItem.separatorItem];
+    [self add:m title:@"Mission Slider 종료" action:@selector(quit:) tag:0];
     self.item.menu = m;
 
+    ensure_conf();
+    engine_init(conf_path().fileSystemRepresentation);
+    [self startEngine];
+}
+// 손쉬운 사용 권한이 없으면 권한 창을 한 번 띄우고, 켜질 때까지 2초마다 다시 시도
+- (void)startEngine {
+    if (engine_try_start()) { [self refreshIcon]; return; }
+    static BOOL asked = NO;
+    if (!asked) {
+        asked = YES;
+        NSDictionary *opt = @{ (__bridge NSString *)kAXTrustedCheckOptionPrompt: @YES };
+        AXIsProcessTrustedWithOptions((__bridge CFDictionaryRef)opt);
+        fprintf(stderr, "손쉬운 사용 권한을 기다리는 중\n");
+    }
     [self refreshIcon];
+    [self performSelector:@selector(startEngine) withObject:nil afterDelay:2.0];
 }
-// 메뉴 열 때마다 설정 파일을 다시 읽어서 체크 표시를 맞춤
-- (BOOL)engineOK {
-    NSString *st = [NSString stringWithContentsOfFile:[NSHomeDirectory() stringByAppendingPathComponent:@"Tools/instaspace/.engine_status"]
-                                             encoding:NSUTF8StringEncoding error:nil];
-    return [st hasPrefix:@"ok"];
-}
+- (BOOL)engineOK { return engine_running(); }
 - (void)refreshIcon { self.item.button.appearsDisabled = !conf_on(@"enabled", YES) || ![self engineOK]; }
 // 메뉴 열 때마다 설정 파일을 다시 읽어서 체크 표시를 맞춤
 - (void)menuWillOpen:(NSMenu *)menu {
     BOOL instant = [get_conf(@"mode") isEqualToString:@"instant"];
     BOOL on = conf_on(@"enabled", YES);
-    self.mStatus.title = ![self engineOK] ? @"Mission Slider — 손쉬운 사용 권한 필요 (Engine)" : on ? @"Mission Slider — 켜짐" : @"Mission Slider — 꺼짐";
+    self.mStatus.title = ![self engineOK] ? @"Mission Slider — 손쉬운 사용 권한 필요" : on ? @"Mission Slider — 켜짐" : @"Mission Slider — 꺼짐";
     self.mInstant.state = instant ? NSControlStateValueOn : NSControlStateValueOff;
     self.mSlide.state   = instant ? NSControlStateValueOff : NSControlStateValueOn;
     NSString *sp = get_conf(@"slide_speed");
@@ -162,6 +191,7 @@ static NSImage *make_icon(void) {
     self.mReverse.state = conf_on(@"reverse", NO) ? NSControlStateValueOn : NSControlStateValueOff;
     self.mTrackpad.state = conf_on(@"trackpad", NO) ? NSControlStateValueOn : NSControlStateValueOff;
     self.mPause.state = on ? NSControlStateValueOff : NSControlStateValueOn;
+    self.mLogin.state = SMAppService.mainAppService.status == SMAppServiceStatusEnabled ? NSControlStateValueOn : NSControlStateValueOff;
     [self refreshIcon];
 }
 - (void)setMode:(NSMenuItem *)it {
@@ -187,6 +217,16 @@ static NSImage *make_icon(void) {
     set_conf(@"enabled", conf_on(@"enabled", YES) ? @"off" : @"on");
     [self refreshIcon];
 }
+// 로그인 항목 등록/해제 (macOS 가 알림을 띄울 수 있음)
+- (void)toggleLogin:(NSMenuItem *)it {
+    SMAppService *svc = SMAppService.mainAppService;
+    NSError *err = nil;
+    if (svc.status == SMAppServiceStatusEnabled) [svc unregisterAndReturnError:&err];
+    else [svc registerAndReturnError:&err];
+    if (svc.status == SMAppServiceStatusRequiresApproval) [SMAppService openSystemSettingsLoginItems];
+    if (err) fprintf(stderr, "로그인 항목 변경 실패: %s\n", err.localizedDescription.UTF8String);
+}
+- (void)quit:(NSMenuItem *)it { [NSApp terminate:nil]; }
 - (void)openConf:(NSMenuItem *)it {
     [NSWorkspace.sharedWorkspace openURL:[NSURL fileURLWithPath:conf_path()]];
 }
