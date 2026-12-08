@@ -1,5 +1,6 @@
 #!/bin/bash
-# Mission Slider.app 빌드 → dist/MissionSlider-<버전>.zip (압축을 풀면 Mission Slider.app)
+# Mission Slider.app 빌드 → dist/MissionSlider.zip (압축을 풀면 Mission Slider.app)
+# zip 이름에 버전을 안 넣어서 releases/latest/download/MissionSlider.zip 주소가 항상 최신을 가리킴
 # 서명: 키체인에 "Mission Slider Signing" 인증서가 있으면 그걸로, 없으면 임시 서명(ad-hoc).
 #   같은 인증서로 서명한 버전끼리는 손쉬운 사용 권한이 그대로 유지됨. 임시 서명은 빌드할 때마다 권한을 다시 켜야 함.
 set -euo pipefail
@@ -41,5 +42,5 @@ else
   echo "서명: 임시(ad-hoc) — 빌드할 때마다 손쉬운 사용 권한을 다시 켜야 함"
 fi
 codesign --verify "$APP"
-ditto -c -k --keepParent "$APP" "dist/MissionSlider-$VER.zip"
-echo "만듦: dist/MissionSlider-$VER.zip"
+ditto -c -k --keepParent "$APP" "dist/MissionSlider.zip"
+echo "만듦: dist/MissionSlider.zip (버전 $VER)"

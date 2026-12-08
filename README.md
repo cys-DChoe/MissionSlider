@@ -15,16 +15,32 @@ Mission Slider 는 이 키를 대신 받아서 **바로(약 0.05초) 또는 짧�
 **macOS 27 이상**에서만 동작합니다.
 
 ## 설치
-1. [Releases](../../releases/latest) 에서 `MissionSlider-<버전>.zip` 을 받아 압축을 풉니다.
-2. `Mission Slider.app` 을 **응용 프로그램** 폴더로 옮깁니다.
-3. 처음 열 때 "확인되지 않은 개발자" 경고가 뜨면:
-   시스템 설정 → 개인정보 보호 및 보안 → 아래쪽의 **그래도 열기** 를 누릅니다. (한 번만)
-4. **손쉬운 사용** 권한 창이 뜨면 시스템 설정에서 `Mission Slider` 를 켭니다. 켜면 2초 안에 알아서 시작합니다.
-5. 메뉴 막대 아이콘 → **로그인 시 자동 실행** 을 켜 두면 재부팅해도 자동으로 켜집니다.
+애플 공증을 받지 않은 앱이라 처음 한 번은 macOS 가 막습니다. 아래 두 방법 중 편한 걸로 하세요.
 
-## 업데이트
-새 버전 zip 을 받아서 응용 프로그램 폴더의 앱을 바꿔치기하면 끝입니다. 설정은 그대로 남습니다.
-같은 인증서로 서명된 버전이라 **손쉬운 사용 권한도 다시 켤 필요 없습니다.**
+### 방법 1. 터미널 (개발자용)
+```bash
+curl -L -o /tmp/MissionSlider.zip https://github.com/cys-DChoe/MissionSlider/releases/latest/download/MissionSlider.zip
+ditto -x -k /tmp/MissionSlider.zip /Applications
+xattr -dr com.apple.quarantine "/Applications/Mission Slider.app" 2>/dev/null
+open "/Applications/Mission Slider.app"
+```
+- `xattr` 줄은 "인터넷에서 받은 파일" 표시를 지워서 macOS 확인 창을 건너뜁니다. 코드를 직접 확인하고 믿을 때만 쓰세요.
+- 업데이트도 같은 명령입니다. 먼저 메뉴 막대 아이콘 → **Mission Slider 종료** 를 누른 뒤 실행하세요.
+
+### 방법 2. 직접 받아서 열기 (비개발자용)
+1. [Releases](../../releases/latest) 에서 `MissionSlider.zip` 을 받아 더블클릭해서 압축을 풉니다.
+2. 나온 `Mission Slider.app` 을 **응용 프로그램** 폴더로 끌어다 놓습니다.
+3. 앱을 더블클릭하면 "'Mission Slider.app'을(를) 열지 않음" 창이 뜹니다. **완료** 를 누르세요. (휴지통으로 이동 ❌)
+4. 시스템 설정 → **개인정보 보호 및 보안** → 맨 아래 "Mission Slider.app이(가) 차단되었습니다" 옆 **그래도 열기** → 암호나 Touch ID 입력.
+5. 앱을 다시 열고, 한 번 더 묻는 창에서 **열기** 를 누릅니다. 이후로는 안 묻습니다.
+- 업데이트: 메뉴 막대 아이콘 → **Mission Slider 종료** → 새 zip 을 받아 응용 프로그램 폴더의 앱을 바꿔치기. (3~5번을 한 번 더 해야 할 수 있음)
+
+### 공통: 처음 실행 후
+1. **손쉬운 사용** 권한 창이 뜨면 시스템 설정에서 `Mission Slider` 를 켭니다. 켜면 2초 안에 알아서 시작합니다.
+   (창이 안 뜨면: 시스템 설정 → 개인정보 보호 및 보안 → 손쉬운 사용 → `+` → 응용 프로그램의 `Mission Slider`)
+2. 메뉴 막대에 아이콘이 생기면 아이콘 → **로그인 시 자동 실행** 을 켭니다. 재부팅해도 자동으로 켜집니다.
+
+업데이트해도 설정은 그대로 남고, 같은 인증서로 서명된 버전이라 **손쉬운 사용 권한도 다시 켤 필요 없습니다.**
 
 ## 메뉴 막대 아이콘
 - 전환 방식: 즉시 / 슬라이드
@@ -58,7 +74,7 @@ Mission Slider 는 `Ctrl+←/→` 와 `Ctrl+숫자` 만 받습니다. 다른 키
 ## 직접 빌드하기
 ```bash
 xcode-select --install   # 처음 한 번
-./build.sh               # → dist/MissionSlider-<버전>.zip
+./build.sh               # → dist/MissionSlider.zip
 ```
 키체인에 `Mission Slider Signing` 인증서가 없으면 임시 서명으로 만들어지고, 그때는 빌드할 때마다 손쉬운 사용 권한을 다시 켜야 합니다.
 
