@@ -4,6 +4,7 @@
 #import <ServiceManagement/ServiceManagement.h>
 #include <ApplicationServices/ApplicationServices.h>
 #include "engine.h"
+#include "update.h"
 
 static NSString *conf_dir(void) {
     return [NSHomeDirectory() stringByAppendingPathComponent:@"Library/Application Support/Mission Slider"];
@@ -38,6 +39,7 @@ static BOOL conf_on(NSString *key, BOOL dflt) {
     NSString *v = get_conf(key); if (!v) return dflt;
     return !([v isEqualToString:@"off"] || [v isEqualToString:@"false"] || [v isEqualToString:@"0"]);
 }
+static BOOL auto_update_on(void) { return conf_on(@"auto_update", YES); }   // 설정에 없으면 켜짐
 
 // ───────────── 설정 파일 고치기 (메뉴에서 바꿀 때) ─────────────
 // key 로 시작하는 줄(주석 말고)을 "key = value" 로 바꿈. 없으면 맨 끝에 붙임.
@@ -105,7 +107,7 @@ static NSImage *make_icon(void) {
 
 @interface App : NSObject <NSApplicationDelegate, NSMenuDelegate>
 @property (strong) NSStatusItem *item;
-@property (strong) NSMenuItem *mInstant, *mSlide, *mReverse, *mTrackpad, *mPause, *mStatus, *mLogin, *mFastMC;
+@property (strong) NSMenuItem *mInstant, *mSlide, *mReverse, *mTrackpad, *mPause, *mStatus, *mLogin, *mFastMC, *mAutoUpdate, *mInstallUpdate;
 @property (strong) NSSlider *slider;
 @property (strong) NSTextField *speedLabel;
 @end
@@ -127,6 +129,8 @@ static NSImage *make_icon(void) {
     NSMenu *m = [[NSMenu alloc] init]; m.delegate = self; m.autoenablesItems = NO;
     self.mStatus = [[NSMenuItem alloc] initWithTitle:@"Mission Slider" action:nil keyEquivalent:@""];
     self.mStatus.enabled = NO; [m addItem:self.mStatus];
+    self.mInstallUpdate = [self add:m title:@"업데이트 설치" action:@selector(installUpdate:) tag:0];
+    self.mInstallUpdate.hidden = YES;                         // 새 버전을 받아 뒀을 때만 보임
     [m addItem:NSMenuItem.separatorItem];
     [self header:m title:@"전환 방식"];
     self.mInstant = [self add:m title:@"즉시 (애니메이션 없음)" action:@selector(setMode:) tag:0];
@@ -157,12 +161,25 @@ static NSImage *make_icon(void) {
     self.mLogin   = [self add:m title:@"로그인 시 자동 실행" action:@selector(toggleLogin:) tag:0];
     [self add:m title:@"설정 파일 열기…" action:@selector(openConf:) tag:0];
     [m addItem:NSMenuItem.separatorItem];
+    self.mAutoUpdate = [self add:m title:@"자동 업데이트" action:@selector(toggleAutoUpdate:) tag:0];
+    [self add:m title:@"업데이트 확인…" action:@selector(checkUpdate:) tag:0];
+    [m addItem:NSMenuItem.separatorItem];
     [self add:m title:@"Mission Slider 종료" action:@selector(quit:) tag:0];
     self.item.menu = m;
 
     ensure_conf();
+    fprintf(stderr, "Mission Slider %s 시작\n", updater_version().UTF8String);
+    // 받아 둔 새 버전이 있으면 여기서 바꿔 끼우고 다시 켜짐 → 엔진은 켜지 않음
+    __weak App *weakSelf = self;
+    if (updater_start(auto_update_on, ^{ [weakSelf refreshUpdateItem]; })) return;
     engine_init(conf_path().fileSystemRepresentation);
     [self startEngine];
+}
+- (void)applicationWillTerminate:(NSNotification *)n { updater_on_quit(); }   // 받아 둔 업데이트는 꺼질 때 설치
+- (void)refreshUpdateItem {
+    NSString *v = updater_ready_version();
+    self.mInstallUpdate.hidden = v == nil;
+    if (v) self.mInstallUpdate.title = [NSString stringWithFormat:@"업데이트 설치 (%@) — 잠깐 꺼졌다 켜짐", v];
 }
 // 손쉬운 사용 권한이 없으면 권한 창을 한 번 띄우고, 켜질 때까지 2초마다 다시 시도
 - (void)startEngine {
@@ -183,7 +200,8 @@ static NSImage *make_icon(void) {
 - (void)menuWillOpen:(NSMenu *)menu {
     BOOL instant = [get_conf(@"mode") isEqualToString:@"instant"];
     BOOL on = conf_on(@"enabled", YES);
-    self.mStatus.title = ![self engineOK] ? @"Mission Slider — 손쉬운 사용 권한 필요" : on ? @"Mission Slider — 켜짐" : @"Mission Slider — 꺼짐";
+    self.mStatus.title = [NSString stringWithFormat:@"Mission Slider %@ — %@", updater_version(),
+                          ![self engineOK] ? @"손쉬운 사용 권한 필요" : on ? @"켜짐" : @"꺼짐"];
     self.mInstant.state = instant ? NSControlStateValueOn : NSControlStateValueOff;
     self.mSlide.state   = instant ? NSControlStateValueOff : NSControlStateValueOn;
     NSString *sp = get_conf(@"slide_speed");
@@ -194,6 +212,8 @@ static NSImage *make_icon(void) {
     self.mTrackpad.state = conf_on(@"trackpad", NO) ? NSControlStateValueOn : NSControlStateValueOff;
     self.mPause.state = on ? NSControlStateValueOff : NSControlStateValueOn;
     self.mFastMC.state = conf_on(@"mission_control", NO) ? NSControlStateValueOn : NSControlStateValueOff;
+    [self refreshUpdateItem];
+    self.mAutoUpdate.state = auto_update_on() ? NSControlStateValueOn : NSControlStateValueOff;
     self.mLogin.state = SMAppService.mainAppService.status == SMAppServiceStatusEnabled ? NSControlStateValueOn : NSControlStateValueOff;
     [self refreshIcon];
 }
@@ -231,6 +251,11 @@ static NSImage *make_icon(void) {
 }
 // Mission Control(Ctrl+↑)·앱 Exposé(Ctrl+↓) 빠르게 — 엔진이 빠른 위아래 스와이프 신호를 보냄. 트랙패드는 "트랙패드 스와이프에도 적용"이 켜져 있을 때.
 - (void)toggleFastMC:(NSMenuItem *)it { set_conf(@"mission_control", conf_on(@"mission_control", NO) ? @"off" : @"on"); }
+// 자동 업데이트: 켜져 있으면 시작 20초 뒤와 하루마다 새 버전을 확인해서 받아 둠.
+// 받아 둔 건 메뉴의 "업데이트 설치" 를 누르거나, 앱을 끄거나, 다음에 켤 때 설치됨
+- (void)toggleAutoUpdate:(NSMenuItem *)it { set_conf(@"auto_update", auto_update_on() ? @"off" : @"on"); }
+- (void)checkUpdate:(NSMenuItem *)it { updater_check_now(); }
+- (void)installUpdate:(NSMenuItem *)it { updater_install_now(); }
 - (void)quit:(NSMenuItem *)it { [NSApp terminate:nil]; }
 - (void)openConf:(NSMenuItem *)it {
     [NSWorkspace.sharedWorkspace openURL:[NSURL fileURLWithPath:conf_path()]];

@@ -27,7 +27,7 @@ build_one() {
 
   xcrun clang -arch arm64 -arch x86_64 -fobjc-arc -O2 -mmacosx-version-min="$MINOS" $EXTRA \
     -framework Cocoa -framework ServiceManagement -framework ApplicationServices -framework CoreFoundation \
-    -o "$APP/Contents/MacOS/MissionSlider" src/app.m src/engine.c
+    -framework Security -o "$APP/Contents/MacOS/MissionSlider" src/app.m src/update.m src/engine.c
   cp resources/default.conf resources/AppIcon.icns "$APP/Contents/Resources/"
   cat > "$APP/Contents/Info.plist" <<PL
 <?xml version="1.0" encoding="UTF-8"?>
