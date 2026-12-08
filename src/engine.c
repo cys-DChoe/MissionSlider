@@ -110,13 +110,34 @@ static double gPush = 0.001, gVel = 9999.0;
 // macOS 27 Dock 은 보낸 방향 부호를 '자연스러운 스크롤' 설정에 맞춰 뒤집어서 읽음.
 // 그래서 그 설정이 켜져 있으면 부호를 한 번 더 뒤집어서, 시스템 설정과 상관없이 키 방향이 같게 함.
 static double gNat = 1.0;
+// macOS 27 이상은 IOHID 데이터를 붙인 새 방식, 15~26(Sequoia, Tahoe)은 붙이지 않는 예전 방식.
+// Sequoia 용 dmg 는 -DMS_LEGACY 로 빌드함 (InstantSpaceSwitcher 의 예전 방식과 같음)
+#ifdef MS_LEGACY
+static const bool gModern = false;
+#else
+static const bool gModern = true;
+#endif
 static void refresh_natural(void) {
     CFPreferencesAppSynchronize(kCFPreferencesAnyApplication);
     Boolean valid = false;
     Boolean nat = CFPreferencesGetAppBooleanValue(CFSTR("com.apple.swipescrolldirection"), kCFPreferencesAnyApplication, &valid);
-    gNat = (valid && nat) ? -1.0 : 1.0;
+    gNat = (gModern && valid && nat) ? -1.0 : 1.0;          // 예전 방식은 뒤집지 않음
+}
+// 예전 방식: 필드만 채워서 그대로 보냄 (IOHID 데이터, 짝 이벤트 없음). 오른쪽 +, 왼쪽 -
+static CGEventRef make_legacy(int phase, bool right, int motion, double prog, double vel) {
+    double sg = right ? 1.0 : -1.0;
+    CGEventRef ev = CGEventCreate(NULL);
+    CGEventSetIntegerValueField(ev, F_TYPE, DOCK);
+    CGEventSetIntegerValueField(ev, F_HIDTYPE, DOCKSWIPE);
+    CGEventSetIntegerValueField(ev, F_PHASE, phase);
+    CGEventSetDoubleValueField(ev, F_PROGRESS, prog * sg);
+    CGEventSetIntegerValueField(ev, F_MOTION, motion);
+    CGEventSetDoubleValueField(ev, F_VELX, vel * sg);
+    CGEventSetDoubleValueField(ev, F_VELY, vel * sg);
+    return ev;
 }
 static CGEventRef make(int phase, bool right) {
+    if (!gModern) return make_legacy(phase, right, 1, phase == BEGAN ? 0.000016 : gPush, phase == ENDED ? gVel : 0.0);
     CGEventRef ev = CGEventCreate(NULL);
     CGEventSetIntegerValueField(ev, F_TYPE, DOCK);
     CGEventSetIntegerValueField(ev, F_HIDTYPE, DOCKSWIPE);
@@ -192,6 +213,7 @@ static void send3(bool right) {
     for (int i = 0; i < 3; i++) {
         if (!ev[i]) continue;
         if (i) usleep(5000);
+        if (!gModern) { CGEventPost(kCGSessionEventTap, ev[i]); CFRelease(ev[i]); continue; }
         CGEventRef c = CGEventCreate(NULL); CGEventSetIntegerValueField(c, F_TYPE, GESTURE);
         atomic_fetch_add(&gOwn, 2); gLastPost = now_s();
         CGEventPost(kCGSessionEventTap, ev[i]); CGEventPost(kCGSessionEventTap, c);
@@ -230,6 +252,7 @@ static void jump_oneshot(bool right, CFIndex dist, Conf c) {
     for (int i = 0; i < 3; i++) {
         if (!ev[i]) continue;
         if (i) usleep(5000);
+        if (!gModern) { CGEventPost(kCGSessionEventTap, ev[i]); CFRelease(ev[i]); continue; }
         CGEventRef g = CGEventCreate(NULL); CGEventSetIntegerValueField(g, F_TYPE, GESTURE);
         atomic_fetch_add(&gOwn, 2); gLastPost = now_s();
         CGEventPost(kCGSessionEventTap, ev[i]); CGEventPost(kCGSessionEventTap, g);
@@ -284,6 +307,7 @@ static double gMcSign = 1.0, gMcSpeed = 9999.0;
 //   진행값(progress)은 위 +, 아래 -. posY 는 이번에 움직인 양인데 부호가 진행값과 반대.
 //   시작할 때 방향 표시(mask) 1/2, 진행값을 float 비트로(135), 끝날 때 속도를 X·Y 둘 다에.
 static CGEventRef make_v(int phase, bool up, double prog, double delta) {
+    if (!gModern) return make_legacy(phase, (up ? 1.0 : -1.0) * gMcSign > 0, 2, prog, phase == ENDED ? gMcSpeed : 0.0);
     double sg = (up ? 1.0 : -1.0) * gMcSign;
     prog *= sg; delta *= sg;
     CGEventRef ev = CGEventCreate(NULL);
@@ -311,6 +335,7 @@ static void send_v(bool up) {
     for (int i = 0; i < 3; i++) {
         CGEventRef ev = make_v(phases[i], up, prog[i], delta[i]); if (!ev) continue;
         if (i) usleep(5000);
+        if (!gModern) { CGEventPost(kCGSessionEventTap, ev); CFRelease(ev); continue; }
         CGEventRef g = CGEventCreate(NULL); CGEventSetIntegerValueField(g, F_TYPE, GESTURE);
         atomic_fetch_add(&gOwn, 2); gLastPost = now_s();
         CGEventPost(kCGSessionEventTap, ev); CGEventPost(kCGSessionEventTap, g);
@@ -363,16 +388,23 @@ static int overlay_state(void) {
     debug_snapshot("check");
     CFArrayRef list = CGWindowListCopyWindowInfo(kCGWindowListOptionOnScreenOnly, kCGNullWindowID);
     if (!list) return 0;
-    int full19 = 0, bar14 = 0;
+    int full19 = 0, bar14 = 0, d18 = 0, d20 = 0;
     for (CFIndex i = 0; i < CFArrayGetCount(list); i++) {
         CFDictionaryRef w = CFArrayGetValueAtIndex(list, i);
         CFStringRef owner = CFDictionaryGetValue(w, kCGWindowOwnerName);
+        if (!gModern) {                                       // 예전 macOS: Dock 창 층 18/20 개수로 판단 (InstantSpaceSwitcher 방식)
+            if (!owner || !CFEqual(owner, CFSTR("Dock"))) continue;
+            int layer = 0; CFNumberRef ln = CFDictionaryGetValue(w, kCGWindowLayer); if (ln) CFNumberGetValue(ln, kCFNumberIntType, &layer);
+            if (layer == 18) d18++; else if (layer == 20) d20++;
+            continue;
+        }
         if (!owner || !CFEqual(owner, CFSTR("WindowManager"))) continue;
         int layer = 0; CFNumberRef ln = CFDictionaryGetValue(w, kCGWindowLayer); if (ln) CFNumberGetValue(ln, kCFNumberIntType, &layer);
         if (layer == 19) full19++; else if (layer == 14) bar14++;
     }
     CFRelease(list);
-    int st = full19 == 0 ? 0 : (bar14 > 0 ? 1 : 2);
+    int st = gModern ? (full19 == 0 ? 0 : (bar14 > 0 ? 1 : 2))
+                     : (d18 == 0 ? 0 : (d20 > d18 ? 1 : 2));
     if (gDebug) fprintf(stderr, "overlay → %s\n", st == 0 ? "없음" : st == 1 ? "Mission Control" : "앱 Exposé");
     return st;
 }
@@ -448,6 +480,7 @@ static CGEventRef trackpad(CGEventRef e) {
         if (!gSwFired && v != 0.0) swipe_fire(v);
         gSwTracking = false; gSwFired = false;
         // Dock 이 제스처를 닫을 수 있게 끝 신호는 보내되, 움직임은 0 으로 지워서 한 번 더 넘어가지 않게 함
+        if (!gModern) return NULL;                             // 예전 방식은 끝 신호를 그냥 막음
         CGEventSetDoubleValueField(e, F_PROGRESS, 0.0);
         CGEventSetDoubleValueField(e, F_VELX, 0.0);
         CGEventSetDoubleValueField(e, F_VELY, 0.0);

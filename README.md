@@ -13,13 +13,21 @@ Mission Slider 는 이 키를 대신 받아서 **바로(약 0.05초) 또는 짧�
 - 맨 끝 데스크탑에서 바깥쪽으로 누르면 아무 일도 안 일어남 (검은 화면 방지)
 - SIP(시스템 무결성 보호)를 끌 필요 없음
 
-**macOS 27 이상**에서만 동작합니다.
+**macOS 버전에 맞는 dmg 를 받으세요.**
+
+| macOS | 받을 파일 |
+|---|---|
+| 27 이상 | `MissionSlider.dmg` |
+| 15 Sequoia, 26 Tahoe | `MissionSlider-Sequoia.dmg` (아직 실사용 확인 전) |
+
+내 macOS 버전은  → 이 Mac에 관하여 에서 볼 수 있습니다.
 
 ## 설치
 애플 공증을 받지 않은 앱이라 처음 한 번은 macOS 가 막습니다. 아래 두 방법 중 편한 걸로 하세요.
 
 ### 방법 1. 터미널 (개발자용)
 ```bash
+# macOS 15~26 이면 아래 주소의 MissionSlider.dmg 를 MissionSlider-Sequoia.dmg 로 바꾸세요
 curl -L -o /tmp/MissionSlider.dmg https://github.com/cys-DChoe/MissionSlider/releases/latest/download/MissionSlider.dmg
 hdiutil attach -quiet -nobrowse -mountpoint /tmp/ms-dmg /tmp/MissionSlider.dmg
 rm -rf "/Applications/Mission Slider.app" && ditto "/tmp/ms-dmg/Mission Slider.app" "/Applications/Mission Slider.app"
@@ -31,7 +39,7 @@ open "/Applications/Mission Slider.app"
 - 업데이트도 같은 명령입니다. 먼저 메뉴 막대 아이콘 → **Mission Slider 종료** 를 누른 뒤 실행하세요.
 
 ### 방법 2. 직접 받아서 설치 (비개발자용)
-1. [Releases](../../releases/latest) 에서 **`MissionSlider.dmg`** 를 받아 더블클릭합니다.
+1. [Releases](../../releases/latest) 에서 macOS 버전에 맞는 **dmg** 를 받아 더블클릭합니다. (위 표 참고)
 2. 열린 창에서 `Mission Slider` 를 옆의 **Applications** 폴더로 끌어다 놓습니다. (크롬 설치하는 것과 같음)
 3. 응용 프로그램 폴더에서 `Mission Slider` 를 더블클릭하면 "'Mission Slider.app'을(를) 열지 않음" 창이 뜹니다.
    **완료** 를 누르세요. (휴지통으로 이동 ❌)
@@ -81,7 +89,7 @@ Mission Slider 는 `Ctrl+←/→` 와 `Ctrl+숫자` 만 받습니다. 다른 키
 ## 직접 빌드하기
 ```bash
 xcode-select --install   # 처음 한 번
-./build.sh               # → dist/MissionSlider.dmg
+./build.sh               # → dist/MissionSlider.dmg (27+), dist/MissionSlider-Sequoia.dmg (15~26)
 ```
 키체인에 `Mission Slider Signing` 인증서가 없으면 임시 서명으로 만들어지고, 그때는 빌드할 때마다 손쉬운 사용 권한을 다시 켜야 합니다.
 
