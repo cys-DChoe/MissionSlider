@@ -138,9 +138,9 @@ static CGEventRef make(int phase, bool right) {
 static char gConf[1024];
 static int gKeys = 10, gReverse = 0;
 static void refresh_natural(void);   // 설정의 keys: 이 번호까지 Ctrl+숫자를 항상 받음 (설정 읽을 때마다 갱신)
-typedef struct { int mode; double speed, slide_speed, slide_push, jump_gap; int jump; double fast_gap; int keys; int reverse; int enabled; int trackpad; int mc; double mc_sign, mc_speed; } Conf;   // mode: 0 instant, 2 slide / jump: 0 step, 1 oneshot, 2 fast
+typedef struct { int mode; double speed, slide_speed, slide_push, jump_gap; int jump; double fast_gap; int keys; int reverse; int enabled; int trackpad; int mc; double mc_sign, mc_speed, mc_push; } Conf;   // mode: 0 instant, 2 slide / jump: 0 step, 1 oneshot, 2 fast
 static Conf read_conf(void) {
-    Conf c = { 0, 40.0, 35.0, 0.3, 100.0, 2, 5.0, 10, 0, 1, 0, 0, 1.0, 9999.0 };
+    Conf c = { 0, 40.0, 35.0, 0.3, 100.0, 2, 5.0, 10, 0, 1, 0, 0, 1.0, 40.0, 0.3 };
     FILE *f = fopen(gConf, "r"); if (!f) return c;
     char line[256], w[64];
     while (fgets(line, sizeof line, f)) {
@@ -155,6 +155,7 @@ static Conf read_conf(void) {
         if (sscanf(p, "mission_control = %63s", w) == 1 || sscanf(p, "mission_control=%63s", w) == 1)
             c.mc = strcmp(w, "on") == 0 || strcmp(w, "true") == 0 || strcmp(w, "1") == 0;
         if (sscanf(p, "mc_sign = %lf", &x) == 1 || sscanf(p, "mc_sign=%lf", &x) == 1) c.mc_sign = x;
+        if (sscanf(p, "mc_push = %lf", &x) == 1 || sscanf(p, "mc_push=%lf", &x) == 1) c.mc_push = x;
         if (sscanf(p, "mc_speed = %lf", &x) == 1 || sscanf(p, "mc_speed=%lf", &x) == 1) c.mc_speed = x;
         if (sscanf(p, "trackpad = %63s", w) == 1 || sscanf(p, "trackpad=%63s", w) == 1)
             c.trackpad = strcmp(w, "on") == 0 || strcmp(w, "true") == 0 || strcmp(w, "1") == 0;
@@ -276,28 +277,37 @@ static int desktop_count(void) { CFIndex idx, n, desk[16]; int nd; return space_
 
 // ───────────── Mission Control / 앱 Exposé 빠르게 (설정 mission_control = on) ─────────────
 // 세/네 손가락 위아래 스와이프와 같은 신호를 아주 빠른 속도로 보냄. 위 = Mission Control, 아래 = 앱 Exposé.
-// mc_sign: 위아래가 반대로 동작하면 -1 로. mc_speed: 손 뗄 때 속도 (클수록 빨리 열림)
+// mc_sign: 위아래가 반대로 동작하면 -1 로. mc_speed: 손 뗄 때 속도 (클수록 빨리 열림), mc_push: 처음 미는 거리
 static double gMcSign = 1.0, gMcSpeed = 9999.0;
-static CGEventRef make_v(int phase, bool up) {
+// 진짜 트랙패드 위아래 스와이프 기록과 같은 모양으로 만듦:
+//   진행값(progress)은 위 +, 아래 -. posY 는 이번에 움직인 양인데 부호가 진행값과 반대.
+//   시작할 때 방향 표시(mask) 1/2, 진행값을 float 비트로(135), 끝날 때 속도를 X·Y 둘 다에.
+static CGEventRef make_v(int phase, bool up, double prog, double delta) {
     double sg = (up ? 1.0 : -1.0) * gMcSign;
+    prog *= sg; delta *= sg;
     CGEventRef ev = CGEventCreate(NULL);
     CGEventSetIntegerValueField(ev, F_TYPE, DOCK);
     CGEventSetIntegerValueField(ev, F_HIDTYPE, DOCKSWIPE);
     CGEventSetIntegerValueField(ev, F_PHASE, phase);
     CGEventSetIntegerValueField(ev, F_PHASE2, phase);
     CGEventSetIntegerValueField(ev, F_MOTION, 2);                  // 2 = 위아래
-    CGEventSetDoubleValueField(ev, F_PROGRESS, phase == BEGAN ? 0.0 : 0.001 * sg);
+    CGEventSetDoubleValueField(ev, F_PROGRESS, prog);
+    CGEventSetDoubleValueField(ev, F_POSY, -delta);
+    float fp = (float)prog; int32_t bits; memcpy(&bits, &fp, 4);
+    CGEventSetIntegerValueField(ev, 135, (int64_t)(uint32_t)bits);
+    if (phase == BEGAN) CGEventSetIntegerValueField(ev, F_MASK, sg > 0 ? 1 : 2);
     CGEventSetDoubleValueField(ev, F_ZOOMY, 3.0);
     CGEventSetDoubleValueField(ev, F_SRC, (double)mach_absolute_time());
-    CGEventSetDoubleValueField(ev, F_POSY, 0.1);
-    if (phase == ENDED) CGEventSetDoubleValueField(ev, F_VELY, gMcSpeed * sg);
+    if (phase == ENDED) { CGEventSetDoubleValueField(ev, F_VELX, gMcSpeed * sg); CGEventSetDoubleValueField(ev, F_VELY, gMcSpeed * sg); }
     CGEventRef a = augment(ev); CFRelease(ev);
     return a;
 }
+static double gMcPush = 0.3;
 static void send_v(bool up) {
     const int phases[3] = { BEGAN, CHANGED, ENDED };
+    const double prog[3] = { 0.02, gMcPush, gMcPush }, delta[3] = { 0.02, gMcPush - 0.02, 0.0 };
     for (int i = 0; i < 3; i++) {
-        CGEventRef ev = make_v(phases[i], up); if (!ev) continue;
+        CGEventRef ev = make_v(phases[i], up, prog[i], delta[i]); if (!ev) continue;
         if (i) usleep(5000);
         CGEventRef g = CGEventCreate(NULL); CGEventSetIntegerValueField(g, F_TYPE, GESTURE);
         atomic_fetch_add(&gOwn, 2); gLastPost = now_s();
@@ -325,26 +335,27 @@ static int overlay_state(void) {
 }
 // Ctrl+↑ / Ctrl+↓: 열려 있으면 닫고, 아니면 엶 (트랙패드에서 반대로 쓸면 닫히는 것과 같게)
 static void mc_key(bool upKey, Conf c) {
-    gMcSign = c.mc_sign; gMcSpeed = c.mc_speed;
+    gMcSign = c.mc_sign; gMcSpeed = c.mc_speed; gMcPush = c.mc_push;
     int st = overlay_state();
     bool up = upKey ? (st != 1) : (st == 2);
     fprintf(stderr, "Ctrl+%s → %s 스와이프\n", upKey ? "↑" : "↓", up ? "위" : "아래");
     send_v(up);
 }
 
-// 진짜 트랙패드 위아래 스와이프 기록 (값 확인용). 켤 때마다 처음 60개만.
-static int gRecLeft = 60;
-static void record_vertical(CGEventRef e) {
+// 진짜 트랙패드 제스처 기록 (값 확인용). 좌우 데스크탑 스와이프 말고 전부, 켤 때마다 처음 120개만.
+static int gRecLeft = 120;
+static void record_gesture(CGEventRef e) {
     if (gRecLeft <= 0) return;
-    if (CGEventGetIntegerValueField(e, F_HIDTYPE) != DOCKSWIPE) return;
-    int64_t motion = CGEventGetIntegerValueField(e, F_MOTION);
-    if (motion == 1) return;
+    int64_t hid = CGEventGetIntegerValueField(e, F_HIDTYPE), motion = CGEventGetIntegerValueField(e, F_MOTION);
+    if (hid == DOCKSWIPE && motion == 1) return;
     gRecLeft--;
-    fprintf(stderr, "rec motion=%lld phase=%lld prog=%.4f posx=%.4f posy=%.4f velx=%.2f vely=%.2f mask=%lld\n",
-            motion, CGEventGetIntegerValueField(e, F_PHASE), CGEventGetDoubleValueField(e, F_PROGRESS),
+    fprintf(stderr, "rec hid=%lld motion=%lld phase=%lld/%lld prog=%.4f posx=%.4f posy=%.4f velx=%.2f vely=%.2f mask=%lld f135=%lld zoomy=%.2f\n",
+            hid, motion, CGEventGetIntegerValueField(e, F_PHASE), CGEventGetIntegerValueField(e, F_PHASE2),
+            CGEventGetDoubleValueField(e, F_PROGRESS),
             CGEventGetDoubleValueField(e, F_POSX), CGEventGetDoubleValueField(e, F_POSY),
             CGEventGetDoubleValueField(e, F_VELX), CGEventGetDoubleValueField(e, F_VELY),
-            CGEventGetIntegerValueField(e, F_MASK));
+            CGEventGetIntegerValueField(e, F_MASK), CGEventGetIntegerValueField(e, 135),
+            CGEventGetDoubleValueField(e, F_ZOOMY));
 }
 
 // ───────────── 트랙패드 스와이프도 같은 속도로 (설정 trackpad = on) ─────────────
@@ -360,7 +371,7 @@ static void swipe_fire(double value) {
     gSwFired = true;
     if (gSwVertical) {                                        // 위아래: 받은 값의 부호 그대로 빠른 신호로
         bool up = value * gTpConf.mc_sign > 0;
-        dispatch_async(gQueue, ^{ Conf c = read_conf(); gMcSign = c.mc_sign; gMcSpeed = c.mc_speed; send_v(up); });
+        dispatch_async(gQueue, ^{ Conf c = read_conf(); gMcSign = c.mc_sign; gMcSpeed = c.mc_speed; gMcPush = c.mc_push; send_v(up); });
         return;
     }
     bool right = value * gNat > 0;                            // '자연스러운 스크롤' 설정까지 맞춰서 실제 방향으로
@@ -371,7 +382,7 @@ static CGEventRef trackpad(CGEventRef e) {
     if (et != DOCK && et != GESTURE) return e;
     if (atomic_load(&gOwn) > 0 && now_s() - gLastPost > 1.0) atomic_store(&gOwn, 0);   // 남은 숫자는 버림
     if (atomic_load(&gOwn) > 0) { atomic_fetch_sub(&gOwn, 1); return e; }               // 우리가 보낸 것
-    if (et == DOCK && (pid_t)CGEventGetIntegerValueField(e, kCGEventSourceUnixProcessID) == 0) record_vertical(e);
+    if (et == DOCK && (pid_t)CGEventGetIntegerValueField(e, kCGEventSourceUnixProcessID) == 0) record_gesture(e);
     Conf c = conf_cached();
     if (!c.trackpad || !c.enabled) { gSwTracking = false; return e; }
     if ((pid_t)CGEventGetIntegerValueField(e, kCGEventSourceUnixProcessID) != 0) return e;   // 다른 앱이 만든 이벤트
