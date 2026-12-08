@@ -103,14 +103,6 @@ static NSImage *make_icon(void) {
     return img;
 }
 
-static const double kFastMC = 0.1;   // Mission Control 애니메이션 시간(초). 기본은 약 0.5초
-static BOOL fast_mc_on(void) {
-    CFPreferencesAppSynchronize(CFSTR("com.apple.dock"));
-    CFPropertyListRef v = CFPreferencesCopyAppValue(CFSTR("expose-animation-duration"), CFSTR("com.apple.dock"));
-    if (v) CFRelease(v);
-    return v != NULL;
-}
-
 @interface App : NSObject <NSApplicationDelegate, NSMenuDelegate>
 @property (strong) NSStatusItem *item;
 @property (strong) NSMenuItem *mInstant, *mSlide, *mReverse, *mTrackpad, *mPause, *mStatus, *mLogin, *mFastMC;
@@ -201,7 +193,7 @@ static BOOL fast_mc_on(void) {
     self.mReverse.state = conf_on(@"reverse", NO) ? NSControlStateValueOn : NSControlStateValueOff;
     self.mTrackpad.state = conf_on(@"trackpad", NO) ? NSControlStateValueOn : NSControlStateValueOff;
     self.mPause.state = on ? NSControlStateValueOff : NSControlStateValueOn;
-    self.mFastMC.state = fast_mc_on() ? NSControlStateValueOn : NSControlStateValueOff;
+    self.mFastMC.state = conf_on(@"mission_control", NO) ? NSControlStateValueOn : NSControlStateValueOff;
     self.mLogin.state = SMAppService.mainAppService.status == SMAppServiceStatusEnabled ? NSControlStateValueOn : NSControlStateValueOff;
     [self refreshIcon];
 }
@@ -237,16 +229,8 @@ static BOOL fast_mc_on(void) {
     if (svc.status == SMAppServiceStatusRequiresApproval) [SMAppService openSystemSettingsLoginItems];
     if (err) fprintf(stderr, "로그인 항목 변경 실패: %s\n", err.localizedDescription.UTF8String);
 }
-// Mission Control·앱 Exposé 열고 닫는 애니메이션을 짧게 (Dock 숨은 설정). 키보드·트랙패드 둘 다 적용.
-// Dock 을 다시 시작해야 반영돼서, 바꾸면 Dock 이 잠깐 깜빡임.
-- (void)toggleFastMC:(NSMenuItem *)it {
-    CFStringRef key = CFSTR("expose-animation-duration"), dock = CFSTR("com.apple.dock");
-    if (fast_mc_on()) CFPreferencesSetAppValue(key, NULL, dock);            // 원래대로 (설정 지움)
-    else CFPreferencesSetAppValue(key, (__bridge CFNumberRef)@(kFastMC), dock);
-    CFPreferencesAppSynchronize(dock);
-    NSTask *t = [NSTask launchedTaskWithLaunchPath:@"/usr/bin/killall" arguments:@[@"Dock"]];
-    (void)t;
-}
+// Mission Control(Ctrl+↑)·앱 Exposé(Ctrl+↓) 빠르게 — 엔진이 빠른 위아래 스와이프 신호를 보냄. 트랙패드는 "트랙패드 스와이프에도 적용"이 켜져 있을 때.
+- (void)toggleFastMC:(NSMenuItem *)it { set_conf(@"mission_control", conf_on(@"mission_control", NO) ? @"off" : @"on"); }
 - (void)quit:(NSMenuItem *)it { [NSApp terminate:nil]; }
 - (void)openConf:(NSMenuItem *)it {
     [NSWorkspace.sharedWorkspace openURL:[NSURL fileURLWithPath:conf_path()]];
@@ -255,6 +239,9 @@ static BOOL fast_mc_on(void) {
 
 
 int main(void) {
+    // 로그: ~/Library/Logs/Mission Slider.log (문제 생겼을 때 확인용)
+    NSString *log = [NSHomeDirectory() stringByAppendingPathComponent:@"Library/Logs/Mission Slider.log"];
+    freopen(log.fileSystemRepresentation, "a", stderr); setvbuf(stderr, NULL, _IOLBF, 0);
     @autoreleasepool {
         NSApplication *app = NSApplication.sharedApplication;
         app.activationPolicy = NSApplicationActivationPolicyAccessory;   // Dock 아이콘 없이 메뉴 막대에만
