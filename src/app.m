@@ -3,6 +3,8 @@
 #import <Cocoa/Cocoa.h>
 #import <ServiceManagement/ServiceManagement.h>
 #include <ApplicationServices/ApplicationServices.h>
+#include <notify.h>
+#include <signal.h>
 #include "engine.h"
 #include "update.h"
 
@@ -39,7 +41,7 @@ static BOOL conf_on(NSString *key, BOOL dflt) {
     NSString *v = get_conf(key); if (!v) return dflt;
     return !([v isEqualToString:@"off"] || [v isEqualToString:@"false"] || [v isEqualToString:@"0"]);
 }
-static BOOL auto_update_on(void) { return conf_on(@"auto_update", YES); }   // 설정에 없으면 켜짐
+static BOOL auto_update_on(void) { return conf_on(@"auto_update", YES); }   // 업데이트 자동 확인. 설정에 없으면 켜짐
 
 // ───────────── 설정 파일 고치기 (메뉴에서 바꿀 때) ─────────────
 // key 로 시작하는 줄(주석 말고)을 "key = value" 로 바꿈. 없으면 맨 끝에 붙임.
@@ -60,6 +62,126 @@ static void set_conf(NSString *key, NSString *value) {
         [lines addObject:newLine]; [lines addObject:@""];
     }
     [[lines componentsJoinedByString:@"\n"] writeToFile:path atomically:YES encoding:NSUTF8StringEncoding error:nil];
+}
+
+// ───────────── 앱 누르면 그 데스크탑으로 빠르게 (설정 app_switch) ─────────────
+// macOS 는 다른 데스크탑에 창이 있는 앱을 누르면 스스로 약 1초 걸려 넘어감. 이걸 끄고 엔진이 빠르게 넘기게 함.
+// 끄는 설정: 시스템 설정 > 데스크탑 및 Dock > "응용 프로그램으로 전환할 때, 응용 프로그램의 윈도우가 열려 있는 스페이스로 전환"
+//   = 전역 환경설정 AppleSpacesSwitchOnActivate (값 없으면 켜짐).
+// 바꾼 뒤 각 앱(AppKit)이 듣는 분산 알림 com.apple.AppleSpacesSwitchOnActivate 를 보내서 바로 적용됨 (시스템 설정이 하는 것과 같음).
+//   Dock 도 이 값을 읽어서 Dock 설정 다시 읽기 알림(com.apple.dock.prefchanged)도 보냄. Dock 을 다시 켜지는(killall) 않음.
+// 바꾸기 전 값은 설정 파일 app_switch_prev 에 적어 두고(on/off/unset), 기능을 끄거나 잠시 끄기·권한 없음·앱 종료면 되돌림.
+//   app_switch_prev = none 이면 우리가 바꾼 게 없다는 뜻. 앱이 비정상 종료돼도 다음에 켤 때 이 값을 보고 맞춤.
+#define SWITCH_KEY CFSTR("AppleSpacesSwitchOnActivate")
+// 지금 값: 1 켜짐, 0 꺼짐, -1 값 없음(= 기본 켜짐)
+static int sys_switch_get(void) {
+    CFPreferencesSynchronize(kCFPreferencesAnyApplication, kCFPreferencesCurrentUser, kCFPreferencesAnyHost);
+    CFPropertyListRef v = CFPreferencesCopyValue(SWITCH_KEY, kCFPreferencesAnyApplication, kCFPreferencesCurrentUser, kCFPreferencesAnyHost);
+    if (!v) return -1;
+    int r = -1;
+    if (CFGetTypeID(v) == CFBooleanGetTypeID()) r = CFBooleanGetValue((CFBooleanRef)v) ? 1 : 0;
+    else if (CFGetTypeID(v) == CFNumberGetTypeID()) { int i = 0; CFNumberGetValue((CFNumberRef)v, kCFNumberIntType, &i); r = i != 0; }
+    CFRelease(v);
+    return r;
+}
+// v: 1 켜기, 0 끄기, -1 값 지우기(기본값으로)
+static void sys_switch_set(int v) {
+    CFPreferencesSetValue(SWITCH_KEY, v < 0 ? NULL : (v ? kCFBooleanTrue : kCFBooleanFalse),
+                          kCFPreferencesAnyApplication, kCFPreferencesCurrentUser, kCFPreferencesAnyHost);
+    CFPreferencesSynchronize(kCFPreferencesAnyApplication, kCFPreferencesCurrentUser, kCFPreferencesAnyHost);
+    [NSDistributedNotificationCenter.defaultCenter postNotificationName:@"com.apple.AppleSpacesSwitchOnActivate"
+                                                                 object:nil userInfo:nil deliverImmediately:YES];
+    notify_post("com.apple.dock.prefchanged");
+    fprintf(stderr, "시스템 설정 AppleSpacesSwitchOnActivate → %s\n", v < 0 ? "기본값(켜짐)" : v ? "켜짐" : "꺼짐");
+}
+static NSString *prev_saved(void) {
+    NSString *p = get_conf(@"app_switch_prev");
+    return (!p || [p isEqualToString:@"none"]) ? nil : p;
+}
+// 시스템 설정을 끔. 처음 바꾸는 거면 원래 값을 설정 파일에 적어 둠
+static void app_switch_apply(void) {
+    if (!prev_saved()) {
+        int cur = sys_switch_get();
+        set_conf(@"app_switch_prev", cur < 0 ? @"unset" : cur ? @"on" : @"off");
+    }
+    if (sys_switch_get() != 0) sys_switch_set(0);
+}
+static NSTimeInterval gHandoffUntil;                         // 다른 모니터 넘김으로 잠깐 켜 둔 동안 (아래 app_handoff)
+// 적어 둔 원래 값으로 되돌림. 그사이 사용자가 시스템 설정에서 직접 다시 켰으면 그대로 둠.
+// 단 우리가 넘김 때문에 잠깐 켜 둔 상태(2초)면 그건 우리 값이니 원래 값으로 맞춤
+static void app_switch_restore(void) {
+    NSString *p = prev_saved();
+    if (!p) return;
+    int v = [p isEqualToString:@"on"] ? 1 : [p isEqualToString:@"off"] ? 0 : -1;
+    int cur = sys_switch_get();
+    BOOL ours = cur == 0 || (cur == 1 && NSProcessInfo.processInfo.systemUptime < gHandoffUntil);
+    if (ours && cur != (v < 0 ? 1 : v)) sys_switch_set(v);
+    set_conf(@"app_switch_prev", @"none");
+}
+// 시스템 설정을 꺼 둘지 맞춤: 기능이 켜져 있고(app_switch), 잠시 끄기가 아니고(enabled), 엔진이 돌 때(손쉬운 사용 권한)만 꺼 둠.
+// 하나라도 아니면 되돌려서 macOS 가 원래대로 넘기게 함 (아니면 아무도 안 넘김).
+// 바뀔 때만 손댐 (지금 꺼 둔 상태 = app_switch_prev 가 있음). 메뉴, 잠시 끄기, 엔진 시작, 설정 파일 직접 고침 때 부름
+static void app_switch_sync(void) {
+    // 손쉬운 사용 권한을 도중에 빼도 탭(engine_running)은 남아 있어서 권한도 직접 봄
+    BOOL want = conf_on(@"app_switch", NO) && conf_on(@"enabled", YES) && engine_running() && AXIsProcessTrusted();
+    if (want == (prev_saved() != nil)) return;
+    if (want) app_switch_apply(); else app_switch_restore();
+}
+// 엔진이 못 넘기는 곳(다른 모니터, 칸을 모르는 창): 시스템 설정을 잠깐 켜고 그 앱을 다시 켜서 macOS 가 넘기게 함.
+// 앱(AppKit)이 설정 바뀜 알림을 받을 시간(0.15초)을 준 뒤 우리 앱 → 그 앱 순서로 켬. 2초 뒤 다시 끔.
+#define HANDOFF_WAIT_S  0.15
+#define HANDOFF_BACK_S  2.0
+static void app_handoff(int pid) {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        NSTimeInterval t = NSProcessInfo.processInfo.systemUptime;
+        if (t < gHandoffUntil || !prev_saved() || sys_switch_get() != 0) return;   // 이미 넘기는 중이거나 우리가 꺼 둔 게 아님
+        gHandoffUntil = t + HANDOFF_BACK_S;
+        sys_switch_set(1);
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(HANDOFF_WAIT_S * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            NSRunningApplication *ra = [NSRunningApplication runningApplicationWithProcessIdentifier:pid];
+            if (ra && !ra.terminated) {
+                [NSApp activate];                             // 이미 켜진 앱은 다시 켜도 안 넘어가서, 우리 앱을 거쳐 다시 켬
+                [ra activateWithOptions:NSApplicationActivateAllWindows];
+            }
+        });
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(HANDOFF_BACK_S * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            if (prev_saved() && sys_switch_get() == 1) sys_switch_set(0);   // 그사이 기능을 껐으면(prev 없음) 그대로 둠
+        });
+    });
+}
+// 엔진이 앱 눌러 이동으로 넘김 신호를 보낸 뒤: 1.5초 안에 데스크탑이 바뀌면 그 앱을 다시 앞으로
+// (넘어간 데스크탑의 맨 앞 앱이 대신 켜지는 걸 막음)
+static pid_t gRefocusPid; static NSTimeInterval gRefocusUntil;
+static void app_jumped(int pid) {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        gRefocusPid = pid; gRefocusUntil = NSProcessInfo.processInfo.systemUptime + 1.5;
+    });
+}
+// 데스크탑이 바뀔 때마다 0.25초 기다렸다가(여러 칸 건너뛰는 중이면 마지막에 한 번),
+// 누른 앱 창이 지금 화면에 있을 때만 한 번 앞으로 가져오고 끝냄. (다른 데스크탑으로 또 넘어갔으면 건드리지 않음)
+static unsigned gRefocusGen;
+static BOOL pid_has_onscreen_window(pid_t pid) {
+    CFArrayRef list = CGWindowListCopyWindowInfo(kCGWindowListOptionOnScreenOnly | kCGWindowListExcludeDesktopElements, kCGNullWindowID);
+    if (!list) return NO;
+    BOOL found = NO;
+    for (NSDictionary *d in (__bridge NSArray *)list) {
+        if ([d[(id)kCGWindowOwnerPID] intValue] == pid && [d[(id)kCGWindowLayer] intValue] == 0) { found = YES; break; }
+    }
+    CFRelease(list);
+    return found;
+}
+static void space_changed(void) {
+    if (!gRefocusPid) return;
+    if (NSProcessInfo.processInfo.systemUptime > gRefocusUntil) { gRefocusPid = 0; return; }
+    unsigned gen = ++gRefocusGen;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 250 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
+        if (gen != gRefocusGen || !gRefocusPid) return;
+        pid_t pid = gRefocusPid;
+        if (!pid_has_onscreen_window(pid)) return;          // 그 앱 창이 없는 데스크탑이면 그대로 둠
+        gRefocusPid = 0;                                     // 한 번만
+        NSRunningApplication *ra = [NSRunningApplication runningApplicationWithProcessIdentifier:pid];
+        if (ra && !ra.terminated && !ra.active) [ra activateWithOptions:0];
+    });
 }
 
 // ───────────── 메뉴 막대 아이콘 ─────────────
@@ -107,9 +229,10 @@ static NSImage *make_icon(void) {
 
 @interface App : NSObject <NSApplicationDelegate, NSMenuDelegate>
 @property (strong) NSStatusItem *item;
-@property (strong) NSMenuItem *mInstant, *mSlide, *mReverse, *mTrackpad, *mPause, *mStatus, *mLogin, *mFastMC, *mAutoUpdate, *mInstallUpdate;
+@property (strong) NSMenuItem *mInstant, *mSlide, *mReverse, *mTrackpad, *mPause, *mStatus, *mLogin, *mFastMC, *mAutoUpdate, *mDrag, *mAppSwitch;
 @property (strong) NSSlider *slider;
 @property (strong) NSTextField *speedLabel;
+@property (strong) dispatch_source_t confWatch;              // 설정 폴더 감시 (설정 파일 직접 고침)
 @end
 
 @implementation App
@@ -129,8 +252,6 @@ static NSImage *make_icon(void) {
     NSMenu *m = [[NSMenu alloc] init]; m.delegate = self; m.autoenablesItems = NO;
     self.mStatus = [[NSMenuItem alloc] initWithTitle:@"Mission Slider" action:nil keyEquivalent:@""];
     self.mStatus.enabled = NO; [m addItem:self.mStatus];
-    self.mInstallUpdate = [self add:m title:@"업데이트 설치" action:@selector(installUpdate:) tag:0];
-    self.mInstallUpdate.hidden = YES;                         // 새 버전을 받아 뒀을 때만 보임
     [m addItem:NSMenuItem.separatorItem];
     [self header:m title:@"전환 방식"];
     self.mInstant = [self add:m title:@"즉시 (애니메이션 없음)" action:@selector(setMode:) tag:0];
@@ -157,11 +278,13 @@ static NSImage *make_icon(void) {
     self.mPause   = [self add:m title:@"잠시 끄기" action:@selector(togglePause:) tag:0];
     [m addItem:NSMenuItem.separatorItem];
     self.mFastMC  = [self add:m title:@"Mission Control 빠르게 (Ctrl+↑/↓, 트랙패드)" action:@selector(toggleFastMC:) tag:0];
+    self.mDrag    = [self add:m title:@"창 끌어서 화면 끝 → 옆 데스크탑" action:@selector(toggleDrag:) tag:0];
+    self.mAppSwitch = [self add:m title:@"앱 누르면 그 데스크탑으로 빠르게" action:@selector(toggleAppSwitch:) tag:0];
     [m addItem:NSMenuItem.separatorItem];
     self.mLogin   = [self add:m title:@"로그인 시 자동 실행" action:@selector(toggleLogin:) tag:0];
     [self add:m title:@"설정 파일 열기…" action:@selector(openConf:) tag:0];
     [m addItem:NSMenuItem.separatorItem];
-    self.mAutoUpdate = [self add:m title:@"자동 업데이트" action:@selector(toggleAutoUpdate:) tag:0];
+    self.mAutoUpdate = [self add:m title:@"업데이트 자동 확인" action:@selector(toggleAutoUpdate:) tag:0];
     [self add:m title:@"업데이트 확인…" action:@selector(checkUpdate:) tag:0];
     [m addItem:NSMenuItem.separatorItem];
     [self add:m title:@"Mission Slider 종료" action:@selector(quit:) tag:0];
@@ -169,21 +292,43 @@ static NSImage *make_icon(void) {
 
     ensure_conf();
     fprintf(stderr, "Mission Slider %s 시작\n", updater_version().UTF8String);
-    // 받아 둔 새 버전이 있으면 여기서 바꿔 끼우고 다시 켜짐 → 엔진은 켜지 않음
-    __weak App *weakSelf = self;
-    if (updater_start(auto_update_on, ^{ [weakSelf refreshUpdateItem]; })) return;
+    updater_start(auto_update_on);                            // 새 버전이 있으면 창으로 물어봄 (스스로 설치하지 않음)
     engine_init(conf_path().fileSystemRepresentation);
+    // 앱 누르면 그 데스크탑으로: 바꿔 둔 게 남아 있으면(비정상 종료) 일단 되돌림. 끄는 건 엔진이 시작된 뒤(startEngine)
+    app_switch_sync();
+    engine_set_app_jumped(app_jumped);
+    engine_set_app_handoff(app_handoff);
+    [self watchConf];
+    NSNotificationCenter *wc = NSWorkspace.sharedWorkspace.notificationCenter;
+    [wc addObserverForName:NSWorkspaceDidActivateApplicationNotification object:nil queue:nil usingBlock:^(NSNotification *note) {
+        NSRunningApplication *ra = note.userInfo[NSWorkspaceApplicationKey];
+        if (ra) engine_app_activated(ra.processIdentifier);  // 판단·이동은 엔진이 뒤에서 함
+    }];
+    [wc addObserverForName:NSWorkspaceActiveSpaceDidChangeNotification object:nil queue:nil usingBlock:^(NSNotification *note) {
+        engine_space_changed();
+        space_changed();
+    }];
     [self startEngine];
-}
-- (void)applicationWillTerminate:(NSNotification *)n { updater_on_quit(); }   // 받아 둔 업데이트는 꺼질 때 설치
-- (void)refreshUpdateItem {
-    NSString *v = updater_ready_version();
-    self.mInstallUpdate.hidden = v == nil;
-    if (v) self.mInstallUpdate.title = [NSString stringWithFormat:@"업데이트 설치 (%@) — 잠깐 꺼졌다 켜짐", v];
+    // kill·로그아웃 등으로 SIGTERM/SIGINT/SIGHUP 을 받아도 시스템 설정을 되돌리고 끝냄 (강제 종료·크래시는 다음에 켤 때 되돌림)
+    static dispatch_source_t sigs[3];
+    int nums[3] = { SIGTERM, SIGINT, SIGHUP };
+    for (int i = 0; i < 3; i++) {
+        signal(nums[i], SIG_IGN);
+        sigs[i] = dispatch_source_create(DISPATCH_SOURCE_TYPE_SIGNAL, (uintptr_t)nums[i], 0, dispatch_get_main_queue());
+        int sig = nums[i];
+        dispatch_source_set_event_handler(sigs[i], ^{
+            fprintf(stderr, "신호 %d 받음 → 시스템 설정 되돌리고 종료\n", sig);
+            app_switch_restore();
+            exit(0);
+        });
+        dispatch_resume(sigs[i]);
+    }
+    // 권한을 빼는 등 알림 없이 바뀌는 경우를 위해 10초마다 맞춰 봄
+    [NSTimer scheduledTimerWithTimeInterval:10 repeats:YES block:^(NSTimer *t) { app_switch_sync(); }];
 }
 // 손쉬운 사용 권한이 없으면 권한 창을 한 번 띄우고, 켜질 때까지 2초마다 다시 시도
 - (void)startEngine {
-    if (engine_try_start()) { [self refreshIcon]; return; }
+    if (engine_try_start()) { app_switch_sync(); [self refreshIcon]; return; }
     static BOOL asked = NO;
     if (!asked) {
         asked = YES;
@@ -193,6 +338,26 @@ static NSImage *make_icon(void) {
     }
     [self refreshIcon];
     [self performSelector:@selector(startEngine) withObject:nil afterDelay:2.0];
+}
+// 설정 파일을 직접 고쳐도(app_switch, enabled) 시스템 설정이 맞게: 설정 폴더가 바뀌면 0.3초 뒤 맞춤.
+// set_conf 는 새 파일로 바꿔 끼우므로(atomically) 파일 말고 폴더를 봄. 우리가 쓴 것도 걸리지만 바뀐 게 없으면 아무것도 안 함
+- (void)watchConf {
+    int fd = open(conf_dir().fileSystemRepresentation, O_EVTONLY);
+    if (fd < 0) return;
+    dispatch_source_t src = dispatch_source_create(DISPATCH_SOURCE_TYPE_VNODE, fd, DISPATCH_VNODE_WRITE, dispatch_get_main_queue());
+    if (!src) { close(fd); return; }
+    static BOOL pending = NO;
+    dispatch_source_set_event_handler(src, ^{
+        if (pending) return;
+        pending = YES;
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 300 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
+            pending = NO;
+            app_switch_sync();
+        });
+    });
+    dispatch_source_set_cancel_handler(src, ^{ close(fd); });
+    dispatch_resume(src);
+    self.confWatch = src;
 }
 - (BOOL)engineOK { return engine_running(); }
 - (void)refreshIcon { self.item.button.appearsDisabled = !conf_on(@"enabled", YES) || ![self engineOK]; }
@@ -212,7 +377,8 @@ static NSImage *make_icon(void) {
     self.mTrackpad.state = conf_on(@"trackpad", NO) ? NSControlStateValueOn : NSControlStateValueOff;
     self.mPause.state = on ? NSControlStateValueOff : NSControlStateValueOn;
     self.mFastMC.state = conf_on(@"mission_control", NO) ? NSControlStateValueOn : NSControlStateValueOff;
-    [self refreshUpdateItem];
+    self.mDrag.state = conf_on(@"drag_switch", YES) ? NSControlStateValueOn : NSControlStateValueOff;
+    self.mAppSwitch.state = conf_on(@"app_switch", NO) ? NSControlStateValueOn : NSControlStateValueOff;
     self.mAutoUpdate.state = auto_update_on() ? NSControlStateValueOn : NSControlStateValueOff;
     self.mLogin.state = SMAppService.mainAppService.status == SMAppServiceStatusEnabled ? NSControlStateValueOn : NSControlStateValueOff;
     [self refreshIcon];
@@ -238,6 +404,7 @@ static NSImage *make_icon(void) {
 - (void)toggleReverse:(NSMenuItem *)it { set_conf(@"reverse", conf_on(@"reverse", NO) ? @"off" : @"on"); }
 - (void)togglePause:(NSMenuItem *)it {
     set_conf(@"enabled", conf_on(@"enabled", YES) ? @"off" : @"on");
+    app_switch_sync();                                        // 잠시 끄는 동안은 시스템 설정을 되돌려서 macOS 가 넘기게 함
     [self refreshIcon];
 }
 // 로그인 항목 등록/해제 (macOS 가 알림을 띄울 수 있음)
@@ -251,12 +418,37 @@ static NSImage *make_icon(void) {
 }
 // Mission Control(Ctrl+↑)·앱 Exposé(Ctrl+↓) 빠르게 — 엔진이 빠른 위아래 스와이프 신호를 보냄. 트랙패드는 "트랙패드 스와이프에도 적용"이 켜져 있을 때.
 - (void)toggleFastMC:(NSMenuItem *)it { set_conf(@"mission_control", conf_on(@"mission_control", NO) ? @"off" : @"on"); }
-// 자동 업데이트: 켜져 있으면 시작 10초 뒤와 하루마다 새 버전을 확인해서 받아 둠.
-// 받아 둔 건 메뉴의 "업데이트 설치" 를 누르거나, 앱을 끄거나, 다음에 켤 때 설치됨
+// 창 끌어서 화면 끝 → 옆 데스크탑 (엔진이 누를 때마다 설정을 읽음)
+- (void)toggleDrag:(NSMenuItem *)it { set_conf(@"drag_switch", conf_on(@"drag_switch", YES) ? @"off" : @"on"); }
+// 앱 누르면 그 데스크탑으로 빠르게: 처음 켤 때 무엇이 바뀌는지 알리고 "확인" 을 눌러야 켬
+- (void)toggleAppSwitch:(NSMenuItem *)it {
+    if (conf_on(@"app_switch", NO)) {
+        set_conf(@"app_switch", @"off");
+        app_switch_sync();
+        return;
+    }
+    if (!conf_on(@"app_switch_agreed", NO)) {
+        [NSApp activate];
+        NSAlert *a = [NSAlert new];
+        a.messageText = @"앱 누르면 그 데스크탑으로 빠르게";
+        a.informativeText = @"Dock, Cmd+Tab, 알림으로 앱을 눌렀을 때 그 앱 창이 다른 데스크탑에만 있으면, macOS 의 느린 이동 대신 Mission Slider 가 빠르게 넘겨 줍니다.\n\n"
+                            @"이를 위해 시스템 설정 > 데스크탑 및 Dock 의 \"응용 프로그램으로 전환할 때, 응용 프로그램의 윈도우가 열려 있는 스페이스로 전환\" 을 끕니다.\n\n"
+                            @"이 기능을 끄거나 Mission Slider 를 종료하면 원래 값으로 되돌립니다.";
+        [a addButtonWithTitle:@"확인"];
+        [a addButtonWithTitle:@"취소"];
+        if ([a runModal] != NSAlertFirstButtonReturn) return;
+        set_conf(@"app_switch_agreed", @"on");
+    }
+    set_conf(@"app_switch", @"on");
+    app_switch_sync();                                        // 잠시 끄기 중이거나 권한이 없으면 그때까지 기다렸다가 끔
+}
+// 업데이트 자동 확인: 켜져 있으면 시작 10초 뒤와 하루마다 새 버전을 확인해서, 있으면 패치 내용을 보여 주고 설치할지 물어봄.
+// 꺼져 있으면 메뉴의 "업데이트 확인…" 때만 확인함
 - (void)toggleAutoUpdate:(NSMenuItem *)it { set_conf(@"auto_update", auto_update_on() ? @"off" : @"on"); }
 - (void)checkUpdate:(NSMenuItem *)it { updater_check_now(); }
-- (void)installUpdate:(NSMenuItem *)it { updater_install_now(); }
 - (void)quit:(NSMenuItem *)it { [NSApp terminate:nil]; }
+// 종료할 때 (메뉴, 업데이트, 로그아웃): 바꿔 둔 시스템 설정을 되돌림. 다음에 켜면 다시 끔
+- (void)applicationWillTerminate:(NSNotification *)n { app_switch_restore(); }
 - (void)openConf:(NSMenuItem *)it {
     [NSWorkspace.sharedWorkspace openURL:[NSURL fileURLWithPath:conf_path()]];
 }
@@ -268,6 +460,7 @@ int main(void) {
     NSString *log = [NSHomeDirectory() stringByAppendingPathComponent:@"Library/Logs/Mission Slider.log"];
     freopen(log.fileSystemRepresentation, "a", stderr); setvbuf(stderr, NULL, _IOLBF, 0);
     @autoreleasepool {
+        updater_after_update();   // 업데이트로 켜졌으면 예전 앱이 꺼지길 기다리고 작업 폴더를 지움 (엔진보다 먼저)
         NSApplication *app = NSApplication.sharedApplication;
         app.activationPolicy = NSApplicationActivationPolicyAccessory;   // Dock 아이콘 없이 메뉴 막대에만
         App *d = [App new]; app.delegate = d;
