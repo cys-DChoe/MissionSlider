@@ -1,0 +1,377 @@
+// Mission Slider Engine — 뒤에서 항상 켜져 있으면서 Ctrl+←/→, Ctrl+숫자 를 직접 받아 데스크탑을 바로 넘김 (macOS 27용)
+// 실행: instaspaced  (손쉬운 사용 권한 필요)
+// 원리: 아주 빠른 트랙패드 스와이프를 흉내 낸 이벤트를 보냄.
+// 이벤트 필드와 IOHID 데이터 구조는 joshuarli/iss (0BSD) 를 참고함.
+#include <ApplicationServices/ApplicationServices.h>
+#include <CoreFoundation/CoreFoundation.h>
+#include <mach/mach_time.h>
+#include <stdbool.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+#include <dispatch/dispatch.h>
+#include <time.h>
+#include <stdio.h>
+#include <stdatomic.h>
+
+enum { F_TYPE = 55, F_HIDTYPE = 110, F_MOTION = 123, F_PROGRESS = 124, F_POSX = 125, F_POSY = 126,
+       F_VELX = 129, F_VELY = 130, F_PHASE = 132, F_PHASE2 = 134, F_ZOOMY = 138, F_SRC = 169,
+       F_MASK = 115, F_RAW = 4205 };
+enum { GESTURE = 29, DOCK = 30, DOCKSWIPE = 23, BEGAN = 1, CHANGED = 2, ENDED = 4 };
+
+#pragma pack(push, 1)
+typedef struct { uint32_t size, type, options; uint8_t depth, reserved[3]; } Base;
+typedef struct { Base b; int32_t px, py, pz; uint32_t mask; uint16_t motion, flavor; int32_t progress; } Fluid;
+typedef struct { Base b; int32_t vx, vy, vz; } Velocity;
+typedef struct { uint64_t ts, sender; uint32_t options, attrlen, count; } Header;
+#pragma pack(pop)
+
+static int32_t fx(double v) { int32_t f = (int32_t)(v * 65536.0); return (f == 0 && v != 0) ? (v > 0 ? 1 : -1) : f; }
+
+static CGEventRef augment(CGEventRef ev) {
+    int64_t phase = CGEventGetIntegerValueField(ev, F_PHASE);
+    double vx = CGEventGetDoubleValueField(ev, F_VELX), vy = CGEventGetDoubleValueField(ev, F_VELY);
+    bool vel = vx != 0 || vy != 0 || phase == ENDED;
+    size_t plen = sizeof(Header) + sizeof(Fluid) + (vel ? sizeof(Velocity) : 0);
+    uint8_t *p = calloc(1, plen);
+    Header *h = (Header *)p; uint64_t ts = CGEventGetTimestamp(ev);
+    h->ts = ts ? ts : mach_absolute_time(); h->count = vel ? 2 : 1;
+    Fluid *f = (Fluid *)(p + sizeof(Header));
+    f->b.size = sizeof(Fluid); f->b.type = 23; f->b.options = (uint32_t)((phase & 0xFF) << 24);
+    f->px = fx(CGEventGetDoubleValueField(ev, F_POSX)); f->py = fx(CGEventGetDoubleValueField(ev, F_POSY));
+    f->mask = (uint32_t)CGEventGetIntegerValueField(ev, F_MASK);
+    f->motion = (uint16_t)CGEventGetIntegerValueField(ev, F_MOTION); f->flavor = 3;
+    f->progress = fx(CGEventGetDoubleValueField(ev, F_PROGRESS));
+    if (vel) { Velocity *v = (Velocity *)(p + sizeof(Header) + sizeof(Fluid));
+               v->b.size = sizeof(Velocity); v->b.type = 9; v->b.depth = 1; v->vx = fx(vx); v->vy = fx(vy); }
+    CFDataRef d = CGEventCreateData(kCFAllocatorDefault, ev);
+    const uint8_t *b = CFDataGetBytePtr(d); CFIndex n = CFDataGetLength(d);
+    CGEventRef out = NULL;
+    if (n >= 4 && b[0] == 0 && b[1] == 0 && b[2] == 0 && b[3] == 2) {
+        size_t nn = (size_t)n + 4 + plen; uint8_t *nb = malloc(nn);
+        memcpy(nb, b, n);
+        nb[n] = (uint8_t)(plen >> 8); nb[n + 1] = (uint8_t)plen;
+        nb[n + 2] = (uint8_t)(F_RAW >> 8); nb[n + 3] = (uint8_t)F_RAW;
+        memcpy(nb + n + 4, p, plen);
+        CFDataRef nd = CFDataCreate(kCFAllocatorDefault, nb, (CFIndex)nn);
+        out = CGEventCreateFromData(kCFAllocatorDefault, nd);
+        CFRelease(nd); free(nb);
+    }
+    CFRelease(d); free(p);
+    return out;
+}
+
+
+// 지금 데스크탑이 맨 끝이면 그 방향으로는 안 보냄 (안 그러면 검은 화면이 보임)
+extern int CGSMainConnectionID(void);
+extern uint64_t CGSGetActiveSpace(int cid);
+extern CFArrayRef CGSCopyManagedDisplaySpaces(int cid);
+static uint64_t num(CFDictionaryRef d, const char *k) {
+    CFStringRef key = CFStringCreateWithCString(NULL, k, kCFStringEncodingUTF8);
+    CFNumberRef n = CFDictionaryGetValue(d, key); CFRelease(key);
+    uint64_t v = 0; if (n) CFNumberGetValue(n, kCFNumberSInt64Type, &v); return v;
+}
+// 애니메이션 중에는 macOS 가 알려 주는 번호가 늦게 바뀜.
+// 그래서 1초 안에 내가 보낸 이동이 있으면, 그 이동이 끝난 뒤의 위치(예상 위치)로 판단함.
+static CFIndex gPredIdx = -1, gPredCount = 0; static double gPredTime = 0;
+static double now_s(void) { return (double)clock_gettime_nsec_np(CLOCK_MONOTONIC) / 1e9; }
+// 지금 위치(idx), 전체 칸 수(n), 일반 데스크탑들의 칸 위치(desk[], nd 개)를 구함
+static bool space_state(CFIndex *idxOut, CFIndex *nOut, CFIndex *desk, int *nd) {
+    int cid = CGSMainConnectionID(); uint64_t cur = CGSGetActiveSpace(cid);
+    CFArrayRef displays = CGSCopyManagedDisplaySpaces(cid); if (!displays) return false;
+    CFIndex idx = -1, n = 0; int k = 0;
+    CFStringRef kSpaces = CFSTR("Spaces");
+    for (CFIndex i = 0; i < CFArrayGetCount(displays) && idx < 0; i++) {
+        CFArrayRef spaces = CFDictionaryGetValue(CFArrayGetValueAtIndex(displays, i), kSpaces);
+        if (!spaces) continue;
+        CFIndex cnt = CFArrayGetCount(spaces); k = 0;
+        for (CFIndex j = 0; j < cnt; j++) {
+            CFDictionaryRef sp = CFArrayGetValueAtIndex(spaces, j);
+            if (num(sp, "ManagedSpaceID") == cur) { idx = j; n = cnt; }
+            if (num(sp, "type") == 0 && k < 16) desk[k++] = j;   // 0 = 일반 데스크탑 (전체 화면 앱 칸은 건너뜀)
+        }
+    }
+    CFRelease(displays);
+    if (idx < 0) return false;
+    if (gPredIdx >= 0 && now_s() - gPredTime < 1.0 && gPredCount == n) idx = gPredIdx;   // 아직 애니메이션 중
+    *idxOut = idx; *nOut = n; *nd = k;
+    return true;
+}
+static bool can_move(bool right) {
+    CFIndex idx, n, desk[16]; int nd;
+    if (!space_state(&idx, &n, desk, &nd)) return true;
+    bool ok = right ? (idx < n - 1) : (idx > 0);
+    if (ok) { gPredIdx = idx + (right ? 1 : -1); gPredCount = n; gPredTime = now_s(); }
+    return ok;
+}
+
+static double gPush = 0.001, gVel = 9999.0;
+// macOS 27 Dock 은 보낸 방향 부호를 '자연스러운 스크롤' 설정에 맞춰 뒤집어서 읽음.
+// 그래서 그 설정이 켜져 있으면 부호를 한 번 더 뒤집어서, 시스템 설정과 상관없이 키 방향이 같게 함.
+static double gNat = 1.0;
+static void refresh_natural(void) {
+    CFPreferencesAppSynchronize(kCFPreferencesAnyApplication);
+    Boolean valid = false;
+    Boolean nat = CFPreferencesGetAppBooleanValue(CFSTR("com.apple.swipescrolldirection"), kCFPreferencesAnyApplication, &valid);
+    gNat = (valid && nat) ? -1.0 : 1.0;
+}
+static CGEventRef make(int phase, bool right) {
+    CGEventRef ev = CGEventCreate(NULL);
+    CGEventSetIntegerValueField(ev, F_TYPE, DOCK);
+    CGEventSetIntegerValueField(ev, F_HIDTYPE, DOCKSWIPE);
+    CGEventSetIntegerValueField(ev, F_PHASE, phase);
+    // 오른쪽은 +, 왼쪽은 - (macOS 27에서 직접 확인함)
+    double pr = (phase == BEGAN) ? 0.0 : gPush;   // 즉시: 0.001, 슬라이드: 0.3 정도
+    CGEventSetDoubleValueField(ev, F_PROGRESS, (right ? pr : -pr) * gNat);
+    CGEventSetIntegerValueField(ev, F_MOTION, 1);
+    CGEventSetIntegerValueField(ev, F_PHASE2, phase);
+    CGEventSetDoubleValueField(ev, F_ZOOMY, 3.0);
+    CGEventSetDoubleValueField(ev, F_SRC, (double)mach_absolute_time());
+    CGEventSetDoubleValueField(ev, F_POSX, 0.1);
+    if (phase == ENDED) CGEventSetDoubleValueField(ev, F_VELX, (right ? gVel : -gVel) * gNat);
+    CGEventRef a = augment(ev); CFRelease(ev);
+    return a;
+}
+
+
+// 설정 파일 (~/Tools/instaspace/instaspace.conf) — 키 누를 때마다 읽어서 바로 적용
+static char gConf[1024];
+static int gKeys = 10, gReverse = 0;
+static void refresh_natural(void);   // 설정의 keys: 이 번호까지 Ctrl+숫자를 항상 받음 (설정 읽을 때마다 갱신)
+typedef struct { int mode; double speed, slide_speed, slide_push, jump_gap; int jump; double fast_gap; int keys; int reverse; int enabled; int trackpad; } Conf;   // mode: 0 instant, 2 slide / jump: 0 step, 1 oneshot, 2 fast
+static Conf read_conf(void) {
+    Conf c = { 0, 40.0, 35.0, 0.3, 100.0, 2, 5.0, 10, 0, 1, 0 };
+    FILE *f = fopen(gConf, "r"); if (!f) return c;
+    char line[256], w[64];
+    while (fgets(line, sizeof line, f)) {
+        char *p = line; while (*p == ' ' || *p == '\t') p++;
+        if (*p == '#') continue;
+        double x;
+        if (sscanf(p, "speed = %lf", &x) == 1 || sscanf(p, "speed=%lf", &x) == 1) c.speed = x;
+        if (sscanf(p, "slide_speed = %lf", &x) == 1 || sscanf(p, "slide_speed=%lf", &x) == 1) c.slide_speed = x;
+        if (sscanf(p, "slide_push = %lf", &x) == 1 || sscanf(p, "slide_push=%lf", &x) == 1) c.slide_push = x;
+        if (sscanf(p, "jump_gap = %lf", &x) == 1 || sscanf(p, "jump_gap=%lf", &x) == 1) c.jump_gap = x;
+        if (sscanf(p, "jump_mode = %63s", w) == 1 || sscanf(p, "jump_mode=%63s", w) == 1) c.jump = strcmp(w, "step") == 0 ? 0 : strcmp(w, "oneshot") == 0 ? 1 : 2;
+        if (sscanf(p, "trackpad = %63s", w) == 1 || sscanf(p, "trackpad=%63s", w) == 1)
+            c.trackpad = strcmp(w, "on") == 0 || strcmp(w, "true") == 0 || strcmp(w, "1") == 0;
+        if (sscanf(p, "enabled = %63s", w) == 1 || sscanf(p, "enabled=%63s", w) == 1)
+            c.enabled = !(strcmp(w, "off") == 0 || strcmp(w, "false") == 0 || strcmp(w, "0") == 0);
+        if (sscanf(p, "reverse = %63s", w) == 1 || sscanf(p, "reverse=%63s", w) == 1)
+            c.reverse = strcmp(w, "on") == 0 || strcmp(w, "true") == 0 || strcmp(w, "1") == 0;
+        if (sscanf(p, "keys = %lf", &x) == 1 || sscanf(p, "keys=%lf", &x) == 1) c.keys = (int)x;
+        if (sscanf(p, "fast_gap = %lf", &x) == 1 || sscanf(p, "fast_gap=%lf", &x) == 1) c.fast_gap = x;
+        if (sscanf(p, "mode = %63s", w) == 1 || sscanf(p, "mode=%63s", w) == 1)
+            c.mode = strcmp(w, "instant") == 0 ? 0 : 2;   // 예전 animation 값은 slide 로 처리
+    }
+    fclose(f); gKeys = c.keys; gReverse = c.reverse; refresh_natural(); return c;
+}
+
+static CFMachPortRef gTap;
+static dispatch_queue_t gQueue;
+
+// 이벤트 3개를 미리 다 만든 뒤, 5ms 간격으로 보냄 (4ms 이하는 Dock 이 끝까지 안 넘김)
+// 우리가 보낸 스와이프도 탭으로 다시 들어옴 (macOS 27 에선 진짜 트랙패드랑 구분이 안 됨).
+// 그래서 보낸 개수를 세어 두고 그만큼은 그냥 통과시킴.
+static atomic_int gOwn = 0;
+static _Atomic double gLastPost = 0;
+static void send3(bool right);
+static void do_switch(bool right) {
+    if (!can_move(right)) return;
+    send3(right);
+}
+static void send3(bool right) {
+    const int phases[3] = { BEGAN, CHANGED, ENDED };
+    CGEventRef ev[3];
+    for (int i = 0; i < 3; i++) ev[i] = make(phases[i], right);
+    for (int i = 0; i < 3; i++) {
+        if (!ev[i]) continue;
+        if (i) usleep(5000);
+        CGEventRef c = CGEventCreate(NULL); CGEventSetIntegerValueField(c, F_TYPE, GESTURE);
+        atomic_fetch_add(&gOwn, 2); gLastPost = now_s();
+        CGEventPost(kCGSessionEventTap, ev[i]); CGEventPost(kCGSessionEventTap, c);
+        CFRelease(ev[i]); CFRelease(c);
+    }
+}
+
+// 설정대로 한 칸 넘김
+static void step(bool right, Conf c) {
+    if (c.mode == 2) { gPush = c.slide_push; gVel = c.slide_speed; } else { gPush = 0.001; gVel = 9999.0; }
+    do_switch(right);
+}
+
+// Ctrl+숫자: 목표 데스크탑까지 한 칸씩 이어서 넘김.
+// 칸 사이는 잠깐 기다리는데(jump_gap), 이때 큐를 막지 않아서 다른 키가 바로 끼어들 수 있음.
+// 새 키가 들어오면 gGen 이 바뀌어서 이전 이동은 그 자리에서 멈춤.
+static uint64_t gGen = 0;
+// 실제 위치(예상 위치 말고 macOS 가 알려 주는 값)를 로그에 남김 — 결과 확인용
+static void log_result(CFIndex from, CFIndex target, const char *how) {
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 1500 * NSEC_PER_MSEC), gQueue, ^{
+        double keep = gPredTime; gPredTime = 0;               // 예상 위치를 잠깐 끄고 진짜 위치를 읽음
+        CFIndex idx, n, desk[16]; int nd; bool ok = space_state(&idx, &n, desk, &nd);
+        gPredTime = keep;
+        fprintf(stderr, "jump %s: %ld → 목표 %ld, 실제 %ld %s\n", how, (long)from, (long)target, ok ? (long)idx : -1L,
+                ok && idx == target ? "OK" : "틀림");
+    });
+}
+
+// 한 번에: 스와이프 하나로 거리만큼 밀어서 바로 목표로 보냄 (1.0 = 한 칸)
+static void jump_oneshot(bool right, CFIndex dist, Conf c) {
+    double push = c.mode == 2 ? c.slide_push : 0.001, vel = c.mode == 2 ? c.slide_speed : 9999.0;
+    gPush = (double)(dist - 1) + push; gVel = vel;
+    const int phases[3] = { BEGAN, CHANGED, ENDED };
+    CGEventRef ev[3];
+    for (int i = 0; i < 3; i++) ev[i] = make(phases[i], right);
+    for (int i = 0; i < 3; i++) {
+        if (!ev[i]) continue;
+        if (i) usleep(5000);
+        CGEventRef g = CGEventCreate(NULL); CGEventSetIntegerValueField(g, F_TYPE, GESTURE);
+        atomic_fetch_add(&gOwn, 2); gLastPost = now_s();
+        CGEventPost(kCGSessionEventTap, ev[i]); CGEventPost(kCGSessionEventTap, g);
+        CFRelease(ev[i]); CFRelease(g);
+    }
+}
+
+static void jump_step(uint64_t gen, int desktop) {
+    if (gen != gGen) return;
+    CFIndex idx, n, desk[16]; int nd;
+    if (!space_state(&idx, &n, desk, &nd) || desktop > nd) return;
+    CFIndex target = desk[desktop - 1];
+    if (idx == target) return;
+    Conf c = read_conf();
+    CFIndex dist = labs((long)(target - idx));
+    if (c.jump == 2 && dist > 1) {
+        // 한 번에: 중간 칸들은 애니메이션 없는 즉시 신호를 쉬지 않고 이어 보내고,
+        // 마지막 한 칸만 설정한 방식(slide 등)으로 보냄 → 목표로 바로 미끄러져 들어감
+        bool right = target > idx;
+        gPush = 0.001; gVel = 9999.0;
+        for (CFIndex i = 0; i < dist - 1; i++) { send3(right); usleep((useconds_t)(c.fast_gap * 1000)); }
+        if (c.mode == 2) { gPush = c.slide_push; gVel = c.slide_speed; } else { gPush = 0.001; gVel = 9999.0; }
+        send3(right);
+        gPredIdx = target; gPredCount = n; gPredTime = now_s();
+        log_result(idx, target, "한번에");
+        return;
+    }
+    if (c.jump == 1 && dist > 1) {
+        jump_oneshot(target > idx, dist, c);
+        gPredIdx = target; gPredCount = n; gPredTime = now_s();
+        log_result(idx, target, "한번에");
+        return;
+    }
+    step(target > idx, c);
+    if (dist > 1)
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(c.jump_gap * 1e6)), gQueue, ^{ jump_step(gen, desktop); });
+    else log_result(-1, target, "한칸씩");
+}
+
+static int desktop_of(int64_t kc) {   // 숫자 키 → 데스크탑 번호 (0 은 10번)
+    switch (kc) { case 18: return 1; case 19: return 2; case 20: return 3; case 21: return 4; case 23: return 5;
+                  case 22: return 6; case 26: return 7; case 28: return 8; case 25: return 9; case 29: return 10; }
+    return 0;
+}
+static int desktop_count(void) { CFIndex idx, n, desk[16]; int nd; return space_state(&idx, &n, desk, &nd) ? nd : 0; }
+
+// ───────────── 트랙패드 스와이프도 같은 속도로 (설정 trackpad = on) ─────────────
+// 진짜 세/네 손가락 좌우 스와이프가 시작되면 원래 스와이프는 막고, 움직이기 시작한 방향으로 우리 신호를 대신 보냄.
+// 화면이 손가락을 따라오지 않고 바로 넘어감. (InstantSpaceSwitcher 의 swipe override 방식)
+static bool gSwTracking = false, gSwFired = false;
+static Conf gTpConf; static double gTpConfTime = -1;
+static Conf conf_cached(void) {                              // 제스처 이벤트는 자주 와서 설정은 0.5초마다만 읽음
+    if (now_s() - gTpConfTime > 0.5) { gTpConf = read_conf(); gTpConfTime = now_s(); }
+    return gTpConf;
+}
+static void swipe_fire(double value) {
+    bool right = value * gNat > 0;                            // '자연스러운 스크롤' 설정까지 맞춰서 실제 방향으로
+    gSwFired = true;
+    dispatch_async(gQueue, ^{ gGen++; step(right, read_conf()); });
+}
+static CGEventRef trackpad(CGEventRef e) {
+    int64_t et = CGEventGetIntegerValueField(e, F_TYPE);
+    if (et != DOCK && et != GESTURE) return e;
+    if (atomic_load(&gOwn) > 0 && now_s() - gLastPost > 1.0) atomic_store(&gOwn, 0);   // 남은 숫자는 버림
+    if (atomic_load(&gOwn) > 0) { atomic_fetch_sub(&gOwn, 1); return e; }               // 우리가 보낸 것
+    Conf c = conf_cached();
+    if (!c.trackpad || !c.enabled) { gSwTracking = false; return e; }
+    if ((pid_t)CGEventGetIntegerValueField(e, kCGEventSourceUnixProcessID) != 0) return e;   // 다른 앱이 만든 이벤트
+    if (et == GESTURE) return gSwTracking ? NULL : e;
+    if (CGEventGetIntegerValueField(e, F_HIDTYPE) != DOCKSWIPE || CGEventGetIntegerValueField(e, F_MOTION) != 1) return e;
+    switch (CGEventGetIntegerValueField(e, F_PHASE)) {
+    case BEGAN: gSwTracking = true; gSwFired = false; return NULL;
+    case CHANGED: {
+        if (!gSwTracking) return e;
+        double pr = CGEventGetDoubleValueField(e, F_PROGRESS);
+        if (!gSwFired && pr != 0.0) swipe_fire(pr);
+        return NULL;
+    }
+    case ENDED: {
+        if (!gSwTracking) return e;
+        double v = CGEventGetDoubleValueField(e, F_VELX);
+        if (!gSwFired && v != 0.0) swipe_fire(v);
+        gSwTracking = false; gSwFired = false;
+        // Dock 이 제스처를 닫을 수 있게 끝 신호는 보내되, 움직임은 0 으로 지워서 한 번 더 넘어가지 않게 함
+        CGEventSetDoubleValueField(e, F_PROGRESS, 0.0);
+        CGEventSetDoubleValueField(e, F_VELX, 0.0);
+        CGEventSetDoubleValueField(e, F_VELY, 0.0);
+        return e;
+    }
+    case 8: gSwTracking = false; gSwFired = false; return NULL;   // 취소
+    default: return gSwTracking ? NULL : e;
+    }
+}
+
+static CGEventRef tap_cb(CGEventTapProxy proxy, CGEventType type, CGEventRef e, void *u) {
+    if (type == kCGEventTapDisabledByTimeout || type == kCGEventTapDisabledByUserInput) {
+        CGEventTapEnable(gTap, true); return e;
+    }
+    if (type != kCGEventKeyDown && type != kCGEventKeyUp) return trackpad(e);
+    int64_t kc = CGEventGetIntegerValueField(e, kCGKeyboardEventKeycode);
+    int desktop = desktop_of(kc);
+    if (kc != 123 && kc != 124 && !desktop) return e;         // ← → 숫자 말고는 그냥 통과
+    CGEventFlags f = CGEventGetFlags(e);
+    const CGEventFlags others = kCGEventFlagMaskCommand | kCGEventFlagMaskShift | kCGEventFlagMaskAlternate;
+    if (!(f & kCGEventFlagMaskControl) || (f & others)) return e;   // Ctrl 만 눌렸을 때만
+    if (!read_conf().enabled) return e;                       // 메뉴에서 "잠시 끄기" 했으면 그냥 통과
+    if (desktop > gKeys && desktop > desktop_count()) return e;   // keys 번까지는 항상 받음, 그 위는 데스크탑이 있을 때만
+    if (type == kCGEventKeyDown) {
+        uint64_t gen = ++gGen;                                // 진행 중인 숫자 이동은 여기서 멈춤
+        if (desktop) dispatch_async(gQueue, ^{ jump_step(gen, desktop); });
+        else {
+            bool key_right = kc == 124;
+            dispatch_async(gQueue, ^{ Conf c = read_conf(); step(c.reverse ? !key_right : key_right, c); });
+        }
+    }
+    return NULL;                                              // 원래 Ctrl+←/→, Ctrl+숫자 는 막음
+}
+
+
+// 메뉴 앱이 상태를 보여 줄 수 있게 파일에 남김
+static void write_status(const char *st) {
+    char p[1100]; snprintf(p, sizeof p, "%s/Tools/instaspace/.engine_status", getenv("HOME"));
+    FILE *f = fopen(p, "w"); if (f) { fputs(st, f); fclose(f); }
+}
+
+int main(void) {
+    snprintf(gConf, sizeof gConf, "%s/Tools/instaspace/instaspace.conf", getenv("HOME"));
+    read_conf();
+    CGSMainConnectionID();                                    // 연결을 미리 열어 둠 (처음 한 번 35ms)
+    gQueue = dispatch_queue_create("instaspace", DISPATCH_QUEUE_SERIAL);
+    CGEventMask mask = CGEventMaskBit(kCGEventKeyDown) | CGEventMaskBit(kCGEventKeyUp) | (1ULL << GESTURE) | (1ULL << DOCK);
+    gTap = CGEventTapCreate(kCGSessionEventTap, kCGHeadInsertEventTap, kCGEventTapOptionDefault, mask, tap_cb, NULL);
+    if (!gTap) {
+        // 권한이 없으면 macOS 권한 요청 창을 띄우고, 허용될 때까지 2초마다 다시 시도
+        write_status("need-permission");
+        const void *k[] = { kAXTrustedCheckOptionPrompt }; const void *v[] = { kCFBooleanTrue };
+        CFDictionaryRef opt = CFDictionaryCreate(NULL, k, v, 1, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+        AXIsProcessTrustedWithOptions(opt); CFRelease(opt);
+        fprintf(stderr, "손쉬운 사용 권한을 기다리는 중\n");
+        while (!gTap) {
+            sleep(2);
+            gTap = CGEventTapCreate(kCGSessionEventTap, kCGHeadInsertEventTap, kCGEventTapOptionDefault, mask, tap_cb, NULL);
+        }
+    }
+    fprintf(stderr, "권한 확인됨, 시작\n");
+    write_status("ok");
+    CFRunLoopAddSource(CFRunLoopGetMain(), CFMachPortCreateRunLoopSource(NULL, gTap, 0), kCFRunLoopCommonModes);
+    CGEventTapEnable(gTap, true);
+    CFRunLoopRun();
+    return 0;
+}
