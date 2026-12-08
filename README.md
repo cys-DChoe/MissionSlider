@@ -82,7 +82,8 @@ xcode-select --install   # 처음 한 번
 
 - `src/engine.c` : 키·트랙패드를 받아 데스크탑을 넘기는 부분
 - `src/app.m` : 메뉴 막대 앱
-- `resources/` : 기본 설정, 앱 아이콘 (`tools/make_app_icon.sh` 로 다시 만듦)
+- `resources/` : 기본 설정, 앱 아이콘(`tools/make_app_icon.sh`), dmg 배경(`tools/make_dmg_bg.sh`)
+- dmg 창 꾸밈은 `tools/setup_dmgbuild.sh` 를 한 번 실행해 두면 들어감 (없으면 기본 창)
 - `release.sh` : 빌드해서 GitHub 릴리스로 올림 (`VERSION` 을 먼저 올릴 것)
 
 ## 참고

@@ -46,10 +46,16 @@ fi
 codesign --verify "$APP"
 ditto -c -k --keepParent "$APP" "dist/MissionSlider.zip"
 # dmg: 열면 Finder 창에 앱과 "Applications" 바로가기가 보여서 끌어다 놓으면 설치됨
-mkdir -p "$WORK/dmg"
-ditto "$APP" "$WORK/dmg/Mission Slider.app"
-ln -s /Applications "$WORK/dmg/Applications"
-hdiutil create -quiet -volname "Mission Slider" -srcfolder "$WORK/dmg" -fs HFS+ -format UDZO -ov "$WORK/MissionSlider.dmg"
+if [ -x tools/.venv/bin/dmgbuild ]; then
+  # 화살표 배경 + 아이콘 위치까지 잡은 dmg
+  tools/.venv/bin/dmgbuild -s tools/dmg_settings.py -D app="$APP" -D bg="$PWD/resources/dmg-background.tiff" "Mission Slider" "$WORK/MissionSlider.dmg" >/dev/null
+else
+  echo "(tools/setup_dmgbuild.sh 를 한 번 실행하면 dmg 창에 화살표 배경이 들어감)"
+  mkdir -p "$WORK/dmg"
+  ditto "$APP" "$WORK/dmg/Mission Slider.app"
+  ln -s /Applications "$WORK/dmg/Applications"
+  hdiutil create -quiet -volname "Mission Slider" -srcfolder "$WORK/dmg" -fs HFS+ -format UDZO -ov "$WORK/MissionSlider.dmg"
+fi
 codesign --force --sign "$SIGN_ID" "$WORK/MissionSlider.dmg" 2>/dev/null || true
 cp "$WORK/MissionSlider.dmg" dist/
 echo "만듦: dist/MissionSlider.zip (버전 $VER)"
