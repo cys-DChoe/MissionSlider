@@ -531,6 +531,7 @@ static void mc_key(bool upKey, Conf c) {
 static Conf conf_cached(void);
 #define CLICK_MARK 0x4D53436CLL                            // 우리가 다시 보낸 클릭 표시
 enum { MCC_PASS = 0, MCC_SPACE = 1, MCC_WINDOW = 2, MCC_BACKGROUND = 3 };
+#define MC_CLOSE_ZONE 30   // 칸 왼쪽 위에서 이 크기(pt) 안쪽은 X 버튼 자리로 보고 손대지 않음
 static struct { bool pending; int kind; int slot; CFStringRef title, ident; AXUIElementRef btn; CGEventRef down; CGPoint p; } gMcc;
 
 static CFStringRef ax_str(AXUIElementRef el, CFStringRef attr) {
@@ -647,6 +648,11 @@ static int mc_classify(CGPoint p, int *slot, CFStringRef *title) {
         if (!space_state(&idx, &n, desk, &nd)) { if (gDebug) LOG("  → 데스크탑 정보를 못 읽음 → macOS 에 넘김\n"); return MCC_PASS; }
         if (hitThumb < 0 && nm == 0) hitThumb = mc_collapsed_slot(p, (int)n);   // 줄이 접혀 이름만 보일 때
         if (hitThumb < 0) { if (gDebug) LOG("  → 데스크탑 줄의 다른 곳 (+ 버튼 등) → macOS 에 넘김\n"); return MCC_PASS; }
+        // 칸 왼쪽 위 모서리엔 마우스를 올리면 X(데스크탑 지우기 / 전체 화면 끝내기) 버튼이 뜸 → 그 자리는 macOS 가 처리
+        if (nm && hitThumb < nm && p.x - mine[hitThumb].origin.x < MC_CLOSE_ZONE && p.y - mine[hitThumb].origin.y < MC_CLOSE_ZONE) {
+            if (gDebug) LOG("  → 칸 왼쪽 위 (X 버튼 자리) → macOS 에 넘김\n");
+            return MCC_PASS;
+        }
         if (nm && n != nm) {
             if (gDebug) LOG("  → 미리보기 수(%d)가 칸 수(%ld)와 다름 → macOS 에 넘김\n", nm, (long)n);
             return MCC_PASS;
