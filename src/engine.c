@@ -587,6 +587,15 @@ static int desktop_of(int64_t kc) {   // 숫자 키 → 데스크탑 번호 (0 �
     return 0;
 }
 static int desktop_count(void) { CFIndex idx, n, desk[16]; int nd; return space_state(&idx, &n, desk, &nd) ? nd : 0; }
+// 메뉴 막대 아이콘용: 지금 데스크탑이 일반 데스크탑 중 몇 번째인지(0부터)와 일반 데스크탑 수. 전체 화면 앱 칸이면 바로 앞 데스크탑
+bool engine_desktop_pos(int *cur, int *count) {
+    CFIndex idx, n, desk[16]; int nd;
+    if (!space_state(&idx, &n, desk, &nd) || nd <= 0) return false;
+    int c = 0;
+    for (int i = 0; i < nd; i++) if (desk[i] <= idx) c = i;
+    *cur = c; *count = nd;
+    return true;
+}
 
 // ───────────── Mission Control / 앱 Exposé 빠르게 (설정 mission_control = on) ─────────────
 // 세/네 손가락 위아래 스와이프와 같은 신호를 아주 빠른 속도로 보냄. 위 = Mission Control, 아래 = 앱 Exposé.

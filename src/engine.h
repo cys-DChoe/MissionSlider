@@ -14,3 +14,5 @@ void engine_set_app_jumped(void (*cb)(int pid));
 void engine_set_app_handoff(void (*cb)(int pid));
 // 데스크탑이 바뀔 때마다 메인 스레드에서 부름 (바뀐 직후 켜진 앱은 앱 눌러 이동에서 뺌)
 void engine_space_changed(void);
+// 메뉴 막대 아이콘용: 지금 데스크탑 순서(0부터)와 일반 데스크탑 수. 모르면 false
+bool engine_desktop_pos(int *cur, int *count);

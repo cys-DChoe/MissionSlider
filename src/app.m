@@ -202,29 +202,42 @@ static double time_for_speed(double v) {
 }
 
 // 메뉴 막대 아이콘: 미션 컨트롤 화면(큰 창 + 위쪽 데스크탑 줄)이 오른쪽으로 미끄러지며 잔상을 남기는 모양
-static NSImage *make_icon(void) {
-    NSImage *img = [NSImage imageWithSize:NSMakeSize(24, 16) flipped:YES drawingHandler:^BOOL(NSRect r) {
+// 메뉴 막대 아이콘: 잔상을 남기며 옆으로 미끄러지는 화면. 화면 안 위쪽 줄은 미션 컨트롤의 데스크탑 줄이고,
+// 실제 데스크탑 수만큼 칸이 있고 지금 데스크탑 칸만 진함 (데스크탑을 넘기면 아이콘도 따라 바뀜)
+static NSImage *make_icon_for(int cur, int count) {
+    const CGFloat W = 27, H = 19;
+    NSImage *img = [NSImage imageWithSize:NSMakeSize(W, H) flipped:YES drawingHandler:^BOOL(NSRect r) {
         CGContextRef cg = NSGraphicsContext.currentContext.CGContext;
-        NSRect main = NSMakeRect(9.5, 2.5, 13, 11);           // 지금 화면
-        const double shift[] = { 7.0, 3.5 }, alpha[] = { 0.18, 0.42 };
+        NSRect main = NSMakeRect(W - 17.2, 2.2, 16.4, 14.6);   // 지금 화면
+        const double shift[] = { 8.4, 4.2 }, alpha[] = { 0.18, 0.42 };
         for (int i = 0; i < 2; i++) {                          // 잔상 2개 (왼쪽일수록 흐림)
-            NSBezierPath *g = [NSBezierPath bezierPathWithRoundedRect:NSOffsetRect(main, -shift[i], 0) xRadius:2 yRadius:2];
-            g.lineWidth = 1.3; [[NSColor colorWithWhite:0 alpha:alpha[i]] setStroke]; [g stroke];
+            NSBezierPath *g = [NSBezierPath bezierPathWithRoundedRect:NSOffsetRect(main, -shift[i], 0) xRadius:2.6 yRadius:2.6];
+            g.lineWidth = 1.5; [[NSColor colorWithWhite:0 alpha:alpha[i]] setStroke]; [g stroke];
         }
-        // 잔상이 지금 화면 안쪽에 비치지 않게 지움
-        CGContextSetBlendMode(cg, kCGBlendModeClear);
-        [[NSBezierPath bezierPathWithRoundedRect:NSInsetRect(main, -0.6, -0.6) xRadius:2.4 yRadius:2.4] fill];
+        CGContextSetBlendMode(cg, kCGBlendModeClear);          // 잔상이 지금 화면 안쪽에 비치지 않게 지움
+        [[NSBezierPath bezierPathWithRoundedRect:NSInsetRect(main, -0.7, -0.7) xRadius:3 yRadius:3] fill];
         CGContextSetBlendMode(cg, kCGBlendModeNormal);
         [NSColor.blackColor set];
-        NSBezierPath *m = [NSBezierPath bezierPathWithRoundedRect:main xRadius:2 yRadius:2];
-        m.lineWidth = 1.4; [m stroke];
-        for (int i = 0; i < 3; i++)                            // 위쪽 데스크탑 줄 (미션 컨트롤)
-            [[NSBezierPath bezierPathWithRoundedRect:NSMakeRect(11.6 + i * 3.4, 4.4, 2.6, 1.9) xRadius:0.5 yRadius:0.5] fill];
-        [[NSBezierPath bezierPathWithRoundedRect:NSMakeRect(12.2, 7.6, 7.6, 4.0) xRadius:0.8 yRadius:0.8] fill];   // 가운데 창
+        NSBezierPath *m = [NSBezierPath bezierPathWithRoundedRect:main xRadius:2.6 yRadius:2.6];
+        m.lineWidth = 1.6; [m stroke];
+        // 데스크탑 줄: 칸 수 = 실제 데스크탑 수 (모르면 3), 지금 칸만 진하게
+        int n = count > 0 ? MIN(count, 8) : 3, c = count > 0 ? MIN(MAX(cur, 0), n - 1) : 1;
+        CGFloat inner = main.size.width - 4.6, gap = n > 5 ? 0.8 : 1.1, tw = (inner - gap * (n - 1)) / n;
+        for (int i = 0; i < n; i++) {
+            [[NSColor colorWithWhite:0 alpha:i == c ? 1.0 : 0.35] set];
+            [[NSBezierPath bezierPathWithRoundedRect:NSMakeRect(NSMinX(main) + 2.3 + i * (tw + gap), NSMinY(main) + 2.4, tw, 2.6) xRadius:0.6 yRadius:0.6] fill];
+        }
+        [NSColor.blackColor set];                              // 가운데 창
+        [[NSBezierPath bezierPathWithRoundedRect:NSMakeRect(NSMinX(main) + 3.4, NSMinY(main) + 6.6, main.size.width - 6.8, 5.2) xRadius:1 yRadius:1] fill];
         return YES;
     }];
     img.template = YES;
     return img;
+}
+static NSImage *make_icon(void) {
+    int cur = 0, count = 0;
+    if (!engine_desktop_pos(&cur, &count)) count = 0;
+    return make_icon_for(cur, count);
 }
 
 // 메뉴의 슬라이드 속도 슬라이더. macOS 27 손잡이는 끝에 가면 슬라이더 칸 바깥으로 반쯤 삐져나와 그려져서,
@@ -337,6 +350,7 @@ static NSImage *make_icon(void) {
     }];
     [wc addObserverForName:NSWorkspaceActiveSpaceDidChangeNotification object:nil queue:nil usingBlock:^(NSNotification *note) {
         engine_space_changed();
+        self.item.button.image = make_icon();   // 아이콘의 데스크탑 줄을 지금 위치로
         space_changed();
     }];
     [self startEngine];
