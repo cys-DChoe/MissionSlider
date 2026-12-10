@@ -227,6 +227,37 @@ static NSImage *make_icon(void) {
     return img;
 }
 
+// 메뉴의 슬라이드 속도 슬라이더. macOS 27 손잡이는 끝에 가면 슬라이더 칸 바깥으로 반쯤 삐져나와 그려져서,
+// 왼쪽 끝(0.50초)에선 손잡이를 잡아도 누른 곳이 칸 바깥이라 안 잡혔음.
+// → 칸 바깥 근처를 누르면(SliderRow 가 이리로 보냄) 누른 자리를 칸 안쪽 끝으로 옮긴 클릭으로 바꿔서 macOS 기본 끌기에 넘김.
+// (끌기를 직접 처리해 봤는데 메뉴 안에서는 끄는 신호를 못 받아서 아예 안 움직였음 → 끌기는 macOS 기본 그대로)
+@interface MSSlider : NSSlider
+@end
+@implementation MSSlider
+- (void)mouseDown:(NSEvent *)e {
+    NSPoint q = [self convertPoint:e.locationInWindow fromView:nil];
+    NSRect in = NSInsetRect(self.bounds, 2, 2);
+    if (NSPointInRect(q, in)) { [super mouseDown:e]; return; }
+    NSPoint c = NSMakePoint(MIN(MAX(q.x, NSMinX(in)), NSMaxX(in)), MIN(MAX(q.y, NSMinY(in)), NSMaxY(in)));
+    NSPoint w = [self convertPoint:c toView:nil];
+    NSEvent *e2 = [NSEvent mouseEventWithType:e.type location:w modifierFlags:e.modifierFlags timestamp:e.timestamp
+                                 windowNumber:e.windowNumber context:nil eventNumber:e.eventNumber clickCount:e.clickCount pressure:e.pressure];
+    [super mouseDown:e2 ?: e];
+}
+@end
+@interface SliderRow : NSView
+@property (weak) NSSlider *slider;
+@end
+@implementation SliderRow
+- (NSView *)hitTest:(NSPoint)p {
+    NSView *h = [super hitTest:p];
+    if (!self.slider || h == self.slider) return h;
+    NSPoint q = [self convertPoint:p fromView:self.superview];
+    if (NSPointInRect(q, NSInsetRect(self.slider.frame, -16, -8))) return self.slider;
+    return h;
+}
+@end
+
 @interface App : NSObject <NSApplicationDelegate, NSMenuDelegate>
 @property (strong) NSStatusItem *item;
 @property (strong) NSMenuItem *mInstant, *mSlide, *mReverse, *mTrackpad, *mPause, *mStatus, *mLogin, *mFastMC, *mAutoUpdate, *mDrag, *mAppSwitch;
@@ -258,7 +289,7 @@ static NSImage *make_icon(void) {
     self.mSlide   = [self add:m title:@"슬라이드" action:@selector(setMode:) tag:2];
     [m addItem:NSMenuItem.separatorItem];
     // 슬라이드 속도: 왼쪽 = 느리게(0.50초), 오른쪽 = 빠르게(0.09초)
-    NSView *v = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, 250, 58)];
+    SliderRow *v = [[SliderRow alloc] initWithFrame:NSMakeRect(0, 0, 250, 58)];
     self.speedLabel = [NSTextField labelWithString:@"슬라이드 속도"];
     self.speedLabel.frame = NSMakeRect(20, 34, 220, 18);
     self.speedLabel.font = [NSFont menuFontOfSize:0];
@@ -267,10 +298,10 @@ static NSImage *make_icon(void) {
     slow.font = fast.font = [NSFont systemFontOfSize:10]; slow.textColor = fast.textColor = NSColor.secondaryLabelColor;
     slow.frame = NSMakeRect(20, 2, 60, 12); fast.frame = NSMakeRect(190, 2, 50, 12); fast.alignment = NSTextAlignmentRight;
     [v addSubview:slow]; [v addSubview:fast];
-    self.slider = [NSSlider sliderWithValue:0 minValue:0 maxValue:41 target:self action:@selector(slid:)];
-    self.slider.frame = NSMakeRect(18, 12, 224, 22);
+    self.slider = [MSSlider sliderWithValue:0 minValue:0 maxValue:41 target:self action:@selector(slid:)];
+    self.slider.frame = NSMakeRect(24, 12, 212, 22);           // 양쪽에 손잡이가 삐져나올 자리를 둠
     self.slider.continuous = YES;
-    [v addSubview:self.slider];
+    [v addSubview:self.slider]; v.slider = self.slider;
     NSMenuItem *sv = [[NSMenuItem alloc] init]; sv.view = v; [m addItem:sv];
     [m addItem:NSMenuItem.separatorItem];
     self.mReverse = [self add:m title:@"트랙패드 방향 반대로" action:@selector(toggleReverse:) tag:0];

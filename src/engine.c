@@ -249,8 +249,8 @@ static void mark_slide(double vel) { gBusyUntil = now_s() + slide_time(vel) + 0.
 //    → 한 번 버려지면 그 뒤 위치 계산이 전부 어긋나서 엉뚱한 쪽으로 가거나, 애니메이션끼리 부딪히거나, 끝 칸에서 막힘.
 //  · 애니메이션 중에 새 신호를 겹쳐 보내면 Dock 이 앞 애니메이션을 붙잡아서 느리고 덜컹거림.
 // [설계]
-//  1. 입력(Ctrl+←/→, 트랙패드, 창 끌기, Ctrl+숫자, 앱 누르기, Mission Control 칸 누르기)은 '목표 칸'만 바꿈.
-//     ←/→ 는 가고 있는 목표를 한 칸 옮김 → 연타해도 빠지지 않고 쌓임.
+//  1. ←/→(키·트랙패드·창 끌기)는 누른 즉시 슬라이드를 보냄 (nav_step 설명). 쌓아 두지 않음.
+//     Ctrl+숫자·앱 누르기·Mission Control 칸 누르기와 Mission Control 직후의 ←/→ 는 '목표 칸'을 정하고 아래 nav_drive 가 감.
 //  2. nav_drive 하나가 진짜 위치(macOS 가 알려 주는 값)에서 목표까지 신호를 보냄. 예상 위치로 계산하지 않음.
 //  3. 신호를 보낸 뒤에는 그 신호가 먹었는지(칸이 실제로 바뀌었는지) 본 다음에만 다음 신호를 보냄.
 //     정해진 시간(즉시 0.08초, 슬라이드는 걸리는 시간 + 0.12초) 안에 안 바뀌면 안 먹은 것 → 진짜 위치에서 다시 보냄.
@@ -258,7 +258,7 @@ static void mark_slide(double vel) { gBusyUntil = now_s() + slide_time(vel) + 0.
 //  5. 새 입력이 들어오면(gGen 이 바뀜) 진행 중이던 이동은 그 자리에서 멈추고, 새 입력이 진짜 위치에서 이어 감.
 // 전부 gQueue 에서만 돎. 메인 스레드와 gQueue 가 둘 다 gGen 을 올려서 atomic.
 static _Atomic uint64_t gGen = 0;
-static _Atomic uint64_t gNavInput = 0;                    // 가장 최근 좌우 입력의 gen (그보다 앞선 입력은 목표만 옮기고 빠짐)
+static _Atomic double gKeyAt = 0;                         // 마지막 키·스와이프를 받은 때 (debug: 누르고 신호까지 걸린 시간)
 static bool gDebug;                                       // (아래에서 정의) debug = on
 static int overlay_state(void);
 static _Atomic double gLastSpaceChange;                   // (아래에서 정의) 마지막으로 데스크탑이 바뀌었다는 알림이 온 때
@@ -277,7 +277,15 @@ static bool space_real(CFIndex *idx, CFIndex *n, CFIndex *desk, int *nd) {
 static CFIndex real_idx(void) { CFIndex idx, n, desk[16]; int nd; return space_real(&idx, &n, desk, &nd) ? idx : -1; }
 
 #define NAV_WIN_INSTANT 0.08      // 즉시 신호가 먹는 데 걸리는 시간 한도 (평소 20~35ms)
-#define NAV_WIN_SLIDE   0.12      // 슬라이드는 걸리는 시간 + 이만큼 (평소 걸리는 시간 + 20~40ms 에 칸이 바뀜)
+// 슬라이드가 먹었는지 판단하는 한도: 걸리는 시간 + 이만큼. 지금 칸 번호(CGSGetActiveSpace)는 슬라이드가 끝나고도
+// 0.14초쯤 뒤에야 바뀜(0.15초 슬라이드 → 0.29초). 한도를 짧게 잡았더니 느린 슬라이드(0.25초 이상)에선 먹은 신호를
+// '안 먹음'으로 보고 다시 보내서, 그게 돌던 애니메이션을 붙잡아 계속 처음부터 다시 돌고(한 번 눌렀는데 계속 감) 칸 번호는 끝내 안 바뀌었음.
+// → 넉넉히 잡고, 데스크탑이 바뀌었다는 알림(슬라이드 끝 무렵에 옴)이 오면 그걸로도 먹은 걸로 봄
+#define NAV_WIN_SLIDE   0.6
+#define NAV_WIN_MC      0.6       // Mission Control 직후에 보낸 슬라이드도 같게. 짧게 잡았더니(0.3·0.45) 느린 슬라이드에서 먹은 걸
+                                  // '버려짐'으로 보고 한 칸 더 보내서, 한 칸 갈 때 끝 칸 너머로 밀려 덜컹거렸음
+                                  // (로그: Mission Control 에서 옆 칸 누름 → 0.77초에 '버려짐' 판단 → 다시 보냄 → 바로 그때 첫 신호가 도착)
+#define MC_OK_MAX       700       // 막히는 시간을 이보다 길게 배우지 않음 (잘못 본 '버려짐' 때문에 1.1초까지 늘었던 적 있음)
 #define NAV_MAX_MISS    5         // 한 이동에서 신호가 이만큼 안 먹으면 그만둠 (잠금 화면 등)
 #define NAV_LATE_MS     1000      // 도착 뒤 한 번 더 보는 때
 static CFIndex gNavTarget = -1;                           // 가고 있는 칸 (-1 = 없음)
@@ -287,7 +295,9 @@ static char gNavName[24] = "";                            // 로그용 이름 ("
 static bool gNavQuiet = false;                            // ←/→ 한 칸 넘기기는 debug 일 때만 기록
 static uint64_t gNavCntGen = 0; static int gNavSends = 0, gNavMiss = 0; static CFIndex gNavDist0 = 0;   // 이번 이동에서 보낸 수·안 먹은 수·처음 거리
 // 마지막으로 보낸 신호 (결과를 아직 안 본 것). gSentWant < 0 이면 없음
-static CFIndex gSentFrom = -1, gSentWant = -1; static uint64_t gSentSpace = 0; static double gSentAt = 0, gSentWin = 0;
+static CFIndex gSentFrom = -1, gSentWant = -1; static uint64_t gSentSpace = 0; static double gSentAt = 0, gSentWin = 0, gSentStart = 0, gSentSlideT = 0; static bool gSentSlide = false; static int gSentDir = 0;
+static bool gNavInstant = false;                          // Mission Control 안에서 칸 누름: 중간 칸은 즉시, 마지막 칸은 슬라이드를 보내고 안 기다림 (mcc_act 가 닫음)
+static bool gNavSeq = false;                              // ←/→ 로 쌓은 이동: 한 칸씩 슬라이드로 (Ctrl+숫자처럼 중간 칸을 즉시로 건너뛰지 않음)
 // Mission Control 을 막 열었거나 닫은 직후: macOS 는 약 0.5초 동안 넘김 신호를 버림 (그 뒤에야 받음).
 //   재 본 값(닫기 신호 뒤, 11번): 0.44~0.48초에 보낸 건 전부 버려지고 0.46~0.55초부터 먹음.
 //   닫는 속도(mc_speed)를 40·60·100·9999 로 바꿔도 똑같았음 → 닫는 애니메이션 길이와 상관없는 macOS 쪽 고정 시간이라 못 줄임.
@@ -312,21 +322,38 @@ static void nav_send(CFIndex from, CFIndex want, CFIndex n, bool slide, double v
     gSentSpace = CGSGetActiveSpace(CGSMainConnectionID());
     double mcAge = now_s() - gMcMovedAt;
     gSentMcAge = (gMcLock && mcAge >= 0 && mcAge < 1.5) ? mcAge : -1;
+    gSentStart = now_s();
+    if (gDebug && gSentStart - gKeyAt < 2) LOG("  신호 보냄 %ld → %ld (누르고 %.0fms)\n", (long)from, (long)want, (gSentStart - gKeyAt) * 1000);
     send3(want > from);
-    gSentFrom = from; gSentWant = want; gSentAt = now_s();
-    gSentWin = slide ? slide_time(c.slide_speed) + NAV_WIN_SLIDE : NAV_WIN_INSTANT;
+    gSentFrom = from; gSentWant = want; gSentAt = now_s(); gSentSlide = slide; gSentDir = want > from ? 1 : -1; gSentSlideT = slide ? slide_time(c.slide_speed) : 0;
+    gSentWin = slide ? slide_time(c.slide_speed) + (gSentMcAge >= 0 ? NAV_WIN_MC : NAV_WIN_SLIDE) : NAV_WIN_INSTANT;
     if (slide) mark_slide(c.slide_speed);
     gPredIdx = want; gPredCount = n; gPredTime = gSentAt;   // 다른 곳(앱 누르기 등)이 보는 예상 위치
 }
-// 마지막으로 보낸 신호의 결과: 칸이 바뀌면 바로 true, 창(gSentWin)이 지나도 그대로면 false (= 안 먹음)
-static bool nav_await(void) {
+// 마지막으로 보낸 신호의 결과: 먹었으면 1, 한도(gSentWin)가 지나도 그대로면 0 (= 안 먹음).
+// gen 이 바뀌면(새 입력) 결과를 남겨 둔 채 -1 → 새 입력 쪽이 이어서 봄
+static int nav_await(uint64_t gen) {
     int cid = CGSMainConnectionID();
-    while (CGSGetActiveSpace(cid) == gSentSpace && now_s() - gSentAt < gSentWin) usleep(2000);
-    bool ok = CGSGetActiveSpace(cid) != gSentSpace;
+    // 알림은 슬라이드가 거의 끝날 때 옴 → 보낸 직후에 온 알림은 앞 이동 것 (로그: 앞 이동 알림이 5ms 뒤에 와서 먹은 걸로 착각함)
+    #define NAV_NOTIFIED (gSentSlide && gLastSpaceChange > gSentStart + gSentSlideT * 0.5)
+    while (CGSGetActiveSpace(cid) == gSentSpace && !NAV_NOTIFIED && now_s() - gSentAt < gSentWin && gen == gGen) usleep(2000);
+    bool notified = NAV_NOTIFIED;
+    // 알림이 먼저 오면 칸 번호가 바뀔 때까지 조금 더 기다림 (바뀌기 전에 다음 신호를 보내면 버려질 수 있음)
+    double tn = now_s();
+    while (notified && CGSGetActiveSpace(cid) == gSentSpace && now_s() - tn < 0.4 && gen == gGen) usleep(2000);
+    #undef NAV_NOTIFIED
+    bool ok = notified || CGSGetActiveSpace(cid) != gSentSpace;
+    if (!ok && gen != gGen && now_s() - gSentAt < gSentWin) return -1;
+    if (!ok && gSentSlide) {                                  // 다시 보내기 전에 조금 더 봄: 늦게 먹은 신호에 한 칸 더 보내면 끝 칸 너머로 밀림
+        double t2 = now_s();
+        while (CGSGetActiveSpace(cid) == gSentSpace && !(gLastSpaceChange > gSentStart + gSentSlideT * 0.5) && now_s() - t2 < 0.15) usleep(2000);
+        ok = CGSGetActiveSpace(cid) != gSentSpace || gLastSpaceChange > gSentStart + gSentSlideT * 0.5;
+        if (ok) LOG("%s: 늦게 먹음 (%.0fms) — 다시 보내지 않음\n", gNavName, (now_s() - gSentAt) * 1000);
+    }
     double ms = (now_s() - gSentAt) * 1000;
     if (ok) {
-        gBusyUntil = 0;                                       // 칸이 바뀌었으면 슬라이드도 끝난 것
-        if (gDebug) LOG("  신호 먹음 (%.0fms 뒤 바뀜)\n", ms);
+        if (CGSGetActiveSpace(cid) != gSentSpace) gBusyUntil = 0;   // 칸 번호가 바뀌었으면 화면의 슬라이드도 끝남
+        if (gDebug) LOG("  신호 먹음 (%.0fms 뒤 %s)\n", ms, CGSGetActiveSpace(cid) != gSentSpace ? "바뀜" : "알림만 옴");
         if (gSentMcAge >= 0) {                                // Mission Control 을 열거나 닫은 뒤 처음 먹은 신호
             double a = gSentMcAge * 1000; int k = gMcKind;
             if (a < gMcOkMs[k]) gMcOkMs[k] = a;
@@ -336,8 +363,12 @@ static bool nav_await(void) {
         }
     } else if (gSentMcAge >= 0) {                             // 애니메이션 중이라 버려진 것 (실패로 안 셈)
         double a = gSentMcAge * 1000; int k = gMcKind;
-        if (a > gMcFailMs[k]) gMcFailMs[k] = a;
-        if (gMcOkMs[k] < a + 25) gMcOkMs[k] = a + 25;
+        if (a < MC_OK_MAX) {
+            if (a > gMcFailMs[k]) gMcFailMs[k] = a;
+            if (gMcOkMs[k] < a + 25) gMcOkMs[k] = a + 25;
+            if (gMcOkMs[k] > MC_OK_MAX) gMcOkMs[k] = MC_OK_MAX;
+        }
+        gMcLock = true;                                       // 다시 보낼 땐 다시 그때까지 기다림
         LOG("%s: Mission Control %s %.0fms 뒤에 보낸 신호가 버려짐 → 다시 보냄 (다음부터 %.0fms 까지 기다림)\n",
             gNavName, k ? "열고" : "닫고", a, gMcOkMs[k]);
     } else {
@@ -345,7 +376,7 @@ static bool nav_await(void) {
         LOG("%s: 신호가 안 먹음 (%.0fms 기다려도 칸 %ld 그대로) → 다시 보냄\n", gNavName, ms, (long)gSentFrom);
     }
     gSentWant = -1; gPredTime = 0;
-    return ok;
+    return ok ? 1 : 0;
 }
 // 결과를 아직 안 본 신호가 있는지. 한참 전에 보낸 것(그 이동이 중간에 취소됨)은 버림 — 지금 칸과 비교해 봐야 뜻이 없음
 static bool nav_pending(void) {
@@ -355,16 +386,15 @@ static bool nav_pending(void) {
     return false;
 }
 static void nav_drive(uint64_t gen);
-static void nav_later(uint64_t gen, double sec) {
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(sec * 1e9)), gQueue, ^{ if (gen == gGen) nav_drive(gen); });
-}
+static void nav_fire_and_forget(CFIndex t, double life);
 static void nav_drive(uint64_t gen) {
     if (gNavCntGen != gen) { gNavCntGen = gen; gNavSends = 0; gNavMiss = 0; gNavDist0 = 0; }
     Conf c = read_conf();
     for (;;) {
         if (nav_pending()) {                                  // 앞 신호의 결과부터 봄 (다른 입력이 보낸 것이어도)
-            bool ok = nav_await();
-            if (ok && gNavSends && gNavDist0 > 1 && c.jump == 2) usleep((useconds_t)(c.fast_gap * 1000));
+            int r = nav_await(gen);
+            if (r < 0) return;                                // 새 입력이 들어옴 → 그쪽이 이어서 봄
+            if (r > 0 && gNavSends && gNavDist0 > 1 && c.jump == 2 && !gNavSeq) usleep((useconds_t)(c.fast_gap * 1000));
         }
         if (gen != gGen) return;                              // 새 입력이 들어옴 → 그쪽이 진짜 위치에서 이어 감
         CFIndex idx, n, desk[16]; int nd;
@@ -405,51 +435,149 @@ static void nav_drive(uint64_t gen) {
             gNavDist0 = dist;
             if (!gNavQuiet || gDebug) LOG("%s: 칸 %ld → %ld (%ld칸)\n", gNavName, (long)idx, (long)target, (long)dist);
         }
-        bool slide = c.mode == 2 && now_s() >= gBusyUntil;    // 앞 슬라이드가 아직 도는 중이면 즉시로
+        // 앞 슬라이드가 끝날 때까지 기다림. 돌고 있는 슬라이드에 새 신호를 겹치면 Dock 이 앞 애니메이션을 붙잡아서
+        // 덜컹거리거나, 예전엔 그때 즉시 신호로 보내서 순간이동처럼 보였음 → 슬라이드는 하나씩 끝까지 보이게
+        while (now_s() < gBusyUntil && gen == gGen) usleep(2000);
+        if (gen != gGen) return;
+        bool slide = c.mode == 2;
+        bool seq = (gNavSeq || c.jump == 0) && !gNavInstant;                    // ←/→ 로 쌓은 이동이나 step 모드: 한 칸씩 슬라이드
         gNavSends++;
-        if (dist > 1 && c.jump == 2) {                        // fast: 중간 칸은 즉시 신호, 먹은 걸 보고 다음 걸 보냄 (루프 처음에서 기다림)
+        if (gMcLock && gNavSeq) {                             // Mission Control 직후 ←/→: 한 칸만 보내고 잠금을 풂 →
+            nav_send(idx, next, n, slide, c.slide_speed, c);  // 그 뒤 입력은 쌓지 않고 바로 보내는 길로 감 (버려졌으면 nav_await 가 다시 잠금)
+            gMcLock = false;
+            continue;
+        }
+        if (dist > 1 && !seq && (c.jump == 2 || gNavInstant)) {   // fast(Ctrl+숫자): 중간 칸은 즉시 신호, 먹은 걸 보고 다음 걸 보냄 (루프 처음에서 기다림)
             nav_send(idx, next, n, false, 0, c);
             continue;
         }
-        if (dist > 1 && c.jump == 1) {                        // oneshot: 스와이프 하나로 거리만큼 밀어서 바로 목표로
+        if (dist > 1 && !seq && c.jump == 1) {                // oneshot: 스와이프 하나로 거리만큼 밀어서 바로 목표로
             nav_send(idx, target, n, slide, c.slide_speed, c);
-            nav_later(gen, gSentWin + 0.01);
+            continue;
+        }
+        // 한 칸: 설정한 방식으로. Ctrl+숫자로 여러 칸을 온 끝이면 칸 수만큼 빠르게 (한 칸 넘길 때처럼 짧게 보이게)
+        nav_send(idx, next, n, slide, c.slide_speed * (double)(dist == 1 && !seq && c.jump == 2 && !gNavInstant ? gNavDist0 : 1), c);
+        if (gNavInstant && dist == 1 && slide) {               // Mission Control 칸 누름: 슬라이드가 화면에서 끝나면 바로 닫음 (mcc_act)
+            nav_fire_and_forget(target, slide_time(c.slide_speed) + 0.45);
             return;
         }
-        // 마지막 한 칸 (step 모드는 매 칸): 설정한 방식으로. 여러 칸을 온 끝이면 칸 수만큼 빠르게 (한 칸 넘길 때처럼 짧게 보이게)
-        nav_send(idx, next, n, slide, c.slide_speed * (double)(dist == 1 && c.jump == 2 ? gNavDist0 : 1), c);
-        // 결과는 큐를 막지 않고 나중에 봄 (그사이 Mission Control 키 등이 밀리지 않게). 안 먹었으면 그때 다시 보냄
-        nav_later(gen, dist > 1 ? c.jump_gap / 1000.0 : gSentWin + 0.01);
-        return;
+        continue;                                             // 루프 처음에서 먹었는지 봄 (새 입력이 오면 거기서 넘겨줌)
     }
 }
-// ←/→ 한 칸: 가고 있는 목표가 있으면 거기서, 없으면 진짜 위치에서 한 칸 옮김
-// held: 키를 꾹 눌러서 반복으로 들어온 것 → 화면이 따라올 때까지는 목표를 더 쌓지 않음 (손을 뗀 뒤에도 한참 더 가지 않게)
+// 돌고 있는 슬라이드가 화면에서 끝날 때까지 기다림 (새 입력이 오면 false). 슬라이드 도중에 거꾸로 가거나 여러 칸을 보내면
+// Dock 이 그 순간 화면 위치에서 새로 계산해서, 예상한 칸과 어긋나 끝 칸 너머로 밀리기도 했음
+// (로그: Ctrl+숫자를 슬라이드 중에 12번 → 칸이 한 번만 바뀌고 예상 위치와 달라짐 → 끝 칸에서 덜컹)
+static bool nav_wait_slide(uint64_t gen) {
+    while (now_s() < gBusyUntil && gen == gGen) usleep(2000);
+    return gen == gGen;
+}
+// 보낸 슬라이드가 아직 도는 중인지 (gPredIdx = 그 슬라이드가 가는 칸).
+// 화면에서 슬라이드가 도는 동안(gBusyUntil 전)은 늘 도는 중. 끝난 뒤엔 칸 번호가 아직 안 바뀌었으면(약 0.3초) 도는 중.
+// (예상 칸과 지금 칸이 같으면 안 도는 걸로 봤더니, 출발 칸으로 되돌아가는 슬라이드 중에 누른 숫자가 '안 도는 중'으로 빠져서
+//  앞 슬라이드가 끝나길 기다리다 다음 키에 취소되고를 반복함 — 로그: 연타하는 동안 신호를 거의 안 보냄)
+static bool nav_inflight(CFIndex real, CFIndex n, double life) {
+    if (gPredIdx < 0 || gPredCount != n || gPredTime <= 0 || now_s() - gPredTime >= life) return false;
+    return now_s() < gBusyUntil || gPredIdx != real;
+}
+// 슬라이드 도중에 바로 보내도 되는지. macOS 트랙패드처럼: 같은 쪽으로 한 칸 더 → 가는 칸에서 한 칸 더 감,
+// 반대쪽으로 출발한 칸까지 되돌아가기 → 출발한 칸으로 돌아감. 둘 다 Dock 이 이어받아 자연스럽게 감.
+// 그 밖(여러 칸, 반대쪽으로 더 멀리)은 Dock 이 그 순간 화면 위치에서 계산해서 어긋나므로 슬라이드가 화면에서 끝난 뒤 보냄
+static bool nav_blend_ok(CFIndex base, CFIndex target) {
+    CFIndex d = target - base; int dir = d > 0 ? 1 : -1;
+    if (labs((long)d) != 1) return false;
+    if (dir == gSentDir) return true;
+    return target == gSentFrom && labs((long)(base - gSentFrom)) == 1;
+}
+// 바로 보낸 신호: 결과를 기다려 다시 보내지 않음. 다 멈춘 뒤 예상 위치가 틀렸으면(신호가 버려짐) 버려서 다음 입력이 진짜 위치에서 시작하게
+static void nav_fire_and_forget(CFIndex t, double life) {
+    gSentWant = -1;
+    double sent = gSentAt; char *name = strdup(gNavName);
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)((life + 0.2) * 1e9)), gQueue, ^{
+        if (gSentAt == sent) {                                // 그 뒤에 또 보냈으면 안 봄
+            CFIndex r = real_idx();
+            if (r != t) LOG("%s: 칸 %ld 로 보냈는데 칸 %ld 에 멈춤 (신호가 버려진 듯) → 예상 위치 버림\n", name, (long)t, (long)r);
+            gPredTime = 0;
+        }
+        free(name);
+    });
+}
+// ←/→ 한 칸 (키·트랙패드·창 끌기): 누른 즉시 슬라이드를 보냄. 쌓아 두거나 앞 슬라이드가 끝나길 기다리지 않음.
+//   슬라이드가 도는 중이면 그 슬라이드가 가는 칸에서 한 칸 더 → Dock 이 돌던 애니메이션을 이어받아 자연스럽게 이어짐.
+//   (1.4.2 는 쌓아 두고 앞 슬라이드가 끝난 뒤 하나씩 보내서, 느린 슬라이드에선 누를 때마다 늦게 반응했음.
+//    그 전엔 도는 중에 즉시 신호로 보내서 순간이동처럼 보였음)
+//   신호가 먹었는지 기다렸다 다시 보내지 않음 (느린 슬라이드는 칸 번호가 끝나고 0.3초 뒤에야 바뀌어서, 기다리면 늦고
+//   잘못 다시 보내면 돌던 애니메이션을 붙잡아 계속 감). 대신 다 멈춘 뒤 예상 위치가 틀렸으면 버림.
+//   Mission Control 을 막 닫은 직후만 예외: 그땐 버려지는 게 흔해서 nav_drive 로 확인하며 보냄.
+// held: 키를 꾹 눌러서 반복으로 들어온 것 → 지금 슬라이드가 끝난 뒤에만 한 칸 더 (반복 간격이 짧아서 다 보내면 Dock 이 버림)
 static void nav_step(uint64_t gen, bool right, bool held, const char *name) {
-    bool chain = gNavTarget >= 0 && gen == gNavGen + 1 && now_s() - gNavSetAt < 1.5;   // 바로 앞 입력도 좌우 이동이고 아직 가는 중
-    if (!chain && nav_pending()) nav_await();                 // 이어 가는 게 아니면 앞 신호가 먹었는지 본 뒤의 진짜 위치에서 시작
-    CFIndex idx, n, desk[16]; int nd;
-    if (!space_real(&idx, &n, desk, &nd)) return;
-    if (gNavTarget >= n) chain = false;
-    CFIndex base = chain ? gNavTarget : idx, t = base + (right ? 1 : -1);
-    bool edge = t < 0 || t >= n;
-    // 맨 끝에서 바깥쪽이면 더 안 감 (가던 건 마저 감). 꾹 누르는 중이면 화면이 목표에 닿은 뒤에만 한 칸 더
-    if (edge || (held && chain && (right ? base > idx : base < idx))) t = base;
-    gNavTarget = t; gNavGen = gen; gNavSetAt = now_s(); gNavQuiet = true;
+    Conf c = read_conf();
+    CFIndex real, n, desk[16]; int nd;
+    if (!space_real(&real, &n, desk, &nd)) return;
+    double life = c.mode == 2 ? slide_time(c.slide_speed) + 0.45 : 0.15;   // 보낸 이동이 칸 번호에 드러나기까지
+    bool moving = nav_inflight(real, n, life);
+    CFIndex base = moving ? gPredIdx : real, t = base + (right ? 1 : -1);
     snprintf(gNavName, sizeof gNavName, "%s", name);
-    if (gDebug) LOG("%s 입력: 칸 %ld%s → 목표 칸 %ld%s\n", name, (long)idx, chain && base != idx ? " (가는 중)" : "", (long)t, edge ? " (끝 칸)" : "");
-    if (gen != gNavInput) return;                             // 뒤에 좌우 입력이 더 와 있음 → 목표만 옮기고 그쪽이 보냄
-    nav_drive(gen);
+    bool mc = gMcLock && now_s() - gMcMovedAt < 1.5;
+    if (mc) { base = real; t = base + (right ? 1 : -1); }   // Mission Control 직후: 아직 아무것도 안 보냈음 → 쌓지 않고 마지막 입력 방향으로 한 칸만
+    if (held && (moving || mc)) return;
+    if (t < 0 || t >= n) { if (gDebug) LOG("%s: 칸 %ld 이 끝 칸 → 안 감\n", name, (long)base); return; }
+    if (mc) {                                                 // 막히는 동안은 기다렸다가 보내고, 버려졌으면 다시 보냄
+        gNavTarget = t; gNavGen = gen; gNavSetAt = now_s(); gNavQuiet = true; gNavSeq = true; gNavInstant = false;
+        if (gDebug) LOG("%s 입력: 칸 %ld → 목표 칸 %ld (Mission Control 직후)\n", name, (long)base, (long)t);
+        nav_drive(gen);
+        return;
+    }
+    gNavTarget = -1;                                          // 가던 Ctrl+숫자 이동 등은 여기서 멈춤 (gen 도 바뀜)
+    if (moving && !nav_blend_ok(base, t)) {                   // 이어받을 수 없는 경우만 앞 슬라이드가 화면에서 끝난 뒤
+        if (!nav_wait_slide(gen)) return;
+    }
+    if (gDebug) LOG("%s: 칸 %ld%s → %ld\n", name, (long)base, moving ? " (슬라이드 중)" : "", (long)t);
+    nav_send(base, t, n, c.mode == 2, c.slide_speed, c);
+    nav_fire_and_forget(t, life);
 }
 // desktop: 1 이상 = 일반 데스크탑 번호 (Ctrl+숫자). 0 이하 = 지금 화면의 칸 위치 -desktop (전체 화면 칸 포함)
+// 슬라이드가 도는 중에 누르면 그 슬라이드가 화면에서 끝나자마자(칸 번호가 바뀌는 0.3초 뒤까지 기다리지 않고) 그 칸에서
+// 목표까지 스와이프 하나로 보냄. 그사이 또 누르면 마지막 것만. 아니면 nav_drive 가 확인하며 감.
+// (1.4.2 는 앞 슬라이드가 먹었는지 확인한 뒤에 계산해서, 0.5초 슬라이드 중에 누르면 0.75초 늦게 반응했음)
+// tries: 1 = Mission Control 안에서 칸 누름 → 전부 즉시 신호로, 바로 보냄
 static void jump_step(uint64_t gen, int desktop, int tries) {
-    (void)tries;
+    gNavInstant = tries == 1;
     if (gen != gGen) return;
     CFIndex idx, n, desk[16]; int nd;
     if (!space_real(&idx, &n, desk, &nd)) return;
     if (desktop > 0 ? desktop > nd : -desktop >= n) return;
-    gNavTarget = desktop > 0 ? desk[desktop - 1] : -desktop; gNavGen = gen; gNavSetAt = now_s(); gNavQuiet = false;
+    CFIndex target = desktop > 0 ? desk[desktop - 1] : -desktop;
     jname(desktop, gNavName, sizeof gNavName);
+    Conf c = read_conf();
+    double life = c.mode == 2 ? slide_time(c.slide_speed) + 0.45 : 0.15;
+    bool moving = nav_inflight(idx, n, life);
+    if (moving && c.mode == 2 && !gNavInstant && !(gMcLock && now_s() - gMcMovedAt < 1.5)) {
+        CFIndex base = gPredIdx;
+        gNavTarget = -1;
+        if (base == target) { if (gDebug) LOG("%s: 이미 그 칸으로 가는 중 (%ld)\n", gNavName, (long)target); return; }
+        // 이어받을 수 있는 한 칸씩으로 나눠 바로 보냄: 반대쪽이면 먼저 출발 칸으로 되돌리고, 그다음 같은 쪽으로 한 칸씩.
+        // 한 칸 신호 사이는 70ms (그보다 붙여 보내면 Dock 이 뒤 신호를 버림 — 로그: 앞 신호 뒤 16~46ms 는 안 바뀜)
+        int dir = target > base ? 1 : -1;
+        bool rev = dir != gSentDir;
+        if (rev && labs((long)(base - gSentFrom)) != 1) {     // 출발 칸을 모름(여러 칸 슬라이드 중) → 화면에서 끝난 뒤 한 번에
+            if (!nav_wait_slide(gen)) return;
+            LOG("%s: 칸 %ld (앞 슬라이드 끝) → %ld (%ld칸)\n", gNavName, (long)base, (long)target, labs((long)(target - base)));
+            nav_send(base, target, n, true, c.slide_speed, c);
+            nav_fire_and_forget(target, life);
+            return;
+        }
+        LOG("%s: 칸 %ld (슬라이드 이어받음) → %ld\n", gNavName, (long)base, (long)target);
+        CFIndex cur = base;
+        if (rev) { CFIndex o = gSentFrom; nav_send(cur, o, n, true, c.slide_speed, c); cur = o; }
+        while (cur != target) {
+            if (cur != base) { usleep(70000); if (gen != gGen) { gSentWant = -1; return; } }
+            CFIndex nx = cur + dir;
+            nav_send(cur, nx, n, true, c.slide_speed, c); cur = nx;
+        }
+        nav_fire_and_forget(target, life);
+        return;
+    }
+    gNavTarget = target; gNavGen = gen; gNavSetAt = now_s(); gNavQuiet = false; gNavSeq = false;
     nav_drive(gen);
 }
 
@@ -926,8 +1054,14 @@ static void mcc_act(int kind, int slot, AXUIElementRef btn, CGEventRef down, CGP
     if (space_state(&idx, &n, desk, &nd)) for (int k = 0; k < nd; k++) if (desk[k] == slot) desktop = k + 1;
     uint64_t gen = ++gGen;
     LOG("MC 데스크탑 누름 (칸 %d) → 열린 채로 넘김\n", slot);
-    jump_step(gen, desktop, 0);
+    // 안에서 슬라이드로 넘기고(설정한 속도), 슬라이드가 화면에서 끝나면 바로 닫음. 전엔 칸 번호가 바뀔 때까지(슬라이드 + 0.3초)
+    // 기다려서 느렸음. 닫기를 즉시 넘기기 + 슬라이드 속도로 보냈더니 애니메이션이 거의 안 보였음
+    jump_step(gen, desktop, 1);
     bool reached = false;
+    if (c.mode == 2 && gPredIdx == slot && now_s() - gPredTime < 1.0) {
+        while (now_s() < gBusyUntil) usleep(2000);
+        reached = true;                                         // 실제로 갔는지는 닫힌 뒤 0.45초에 봄 (아래)
+    }
     for (int i = 0; i < 50 && !reached; i++) { if (real_idx() == slot) reached = true; else usleep(10000); }
     // 닫기는 확인 없이 보냄: Mission Control 안에서 칸을 넘긴 직후엔 열려 있어도 '닫힘'으로 읽혀서(로그: '빠르게 닫음' 뒤에
     // '열려 있음'), 확인했다가 닫기를 안 보내 Mission Control 이 남았음. 두 번 누름은 손 뗄 때 gMcMaybe 를 끄는 걸로 막힘
@@ -937,7 +1071,7 @@ static void mcc_act(int kind, int slot, AXUIElementRef btn, CGEventRef down, CGP
         LOG("  열린 채로는 안 넘어감 → 닫고 다시 넘김\n");
         mc_wait_closed(); usleep(200000);
         gPredTime = 0;
-        jump_step(++gGen, desktop, 0);
+        jump_step(++gGen, desktop, 0);                          // 닫은 뒤라 평소 방식으로
         return;
     }
     LOG("  그 칸 도착 (%.0fms) → 빠르게 닫음\n", (now_s() - t0) * 1000);
@@ -1139,7 +1273,7 @@ static void swipe_fire(double value) {
         return;
     }
     bool right = value * gNat > 0;                            // '자연스러운 스크롤' 설정까지 맞춰서 실제 방향으로
-    uint64_t gen = ++gGen; gNavInput = gen;                   // 입력 순서는 받은 때 정함 (연달아 쓸면 목표가 쌓임)
+    uint64_t gen = ++gGen; gKeyAt = now_s();                  // 입력 순서는 받은 때 정함
     dispatch_async(gQueue, ^{ Conf c = read_conf(); bool r = c.reverse ? !right : right;   // 메뉴 "방향 반대로" 는 트랙패드에만
                               nav_step(gen, r, false, r ? "쓸기 →" : "쓸기 ←"); });
 }
@@ -1294,7 +1428,7 @@ static void drag_check(void) {
     gDrag.lastFire = t; gDrag.lastSide = side; gDrag.armed = false;
     bool right = side > 0;
     LOG("창 끌기 → %s 끝 → 옆 데스크탑으로 (끝에 닿고 %.0fms)\n", right ? "오른쪽" : "왼쪽", (t - gDrag.edgeSince) * 1000);
-    uint64_t gen = ++gGen; gNavInput = gen;
+    uint64_t gen = ++gGen;
     dispatch_async(gQueue, ^{ nav_step(gen, right, false, right ? "창 끌기 →" : "창 끌기 ←"); });   // 끝 칸이면 nav_step 이 막아 줌
     drag_recheck_later(DRAG_COOLDOWN);
 }
@@ -1402,12 +1536,11 @@ static CGEventRef tap_cb_inner(CGEventTapProxy proxy, CGEventType type, CGEventR
     }
     if (desktop > gKeys && desktop > desktop_count()) return e;   // keys 번까지는 항상 받음, 그 위는 데스크탑이 있을 때만
     if (type == kCGEventKeyDown) {
-        uint64_t gen = ++gGen;                                // 진행 중인 숫자 이동은 여기서 멈춤
+        uint64_t gen = ++gGen; gKeyAt = now_s();              // 진행 중인 숫자 이동은 여기서 멈춤
         if (desktop) dispatch_async(gQueue, ^{ jump_step(gen, desktop, 0); });
         else {
             bool key_right = kc == 124;
             bool held = CGEventGetIntegerValueField(e, kCGKeyboardEventAutorepeat) != 0;
-            gNavInput = gen;
             dispatch_async(gQueue, ^{ nav_step(gen, key_right, held, key_right ? "Ctrl+→" : "Ctrl+←"); });
         }
     }
