@@ -401,6 +401,17 @@ static UpdateWindow *gWin;                                    // 떠 있는 창 
     c.createsNewApplicationInstance = YES;
     c.activates = NO; c.addsToRecentItems = NO;
     c.arguments = @[@"--after-update", [NSString stringWithFormat:@"%d", getpid()], work];
+    // 새 앱이 프로세스로 뜨면 바로 꺼짐. 완료 알림만 기다리면, 새 앱은 예전 앱이 꺼지길 기다려서 둘 다 8초 동안 같이 떠 있었음
+    NSString *bid = NSBundle.mainBundle.bundleIdentifier;
+    __block int polls = 0;
+    [NSTimer scheduledTimerWithTimeInterval:0.1 repeats:YES block:^(NSTimer *tm) {
+        for (NSRunningApplication *ra in [NSRunningApplication runningApplicationsWithBundleIdentifier:bid])
+            if (ra.processIdentifier != getpid()) {
+                ulog(@"새 앱이 떴음 (pid %d) — 지금 앱은 꺼짐", ra.processIdentifier);
+                [tm invalidate]; [NSApp terminate:nil]; exit(0);
+            }
+        if (++polls > 150) [tm invalidate];                   // 15초 넘게 안 뜨면 아래 완료 알림에 맡김
+    }];
     [NSWorkspace.sharedWorkspace openApplicationAtURL:[NSURL fileURLWithPath:app] configuration:c
                                     completionHandler:^(NSRunningApplication *ra, NSError *err) {
         on_main(^{
