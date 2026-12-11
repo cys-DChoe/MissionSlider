@@ -1490,6 +1490,7 @@ static CGEventRef mouse_cb(CGEventTapProxy proxy, CGEventType type, CGEventRef e
     return e;                                                 // 마우스 이벤트는 항상 그대로
 }
 
+static _Atomic int gMcPending = 0;                            // 작업 줄에 쌓여 있는 Ctrl+↑/↓ 수
 static CGEventRef tap_cb_inner(CGEventTapProxy proxy, CGEventType type, CGEventRef e, void *u);
 static CGEventRef tap_cb(CGEventTapProxy proxy, CGEventType type, CGEventRef e, void *u) {
     double t0 = now_s();
@@ -1539,7 +1540,18 @@ static CGEventRef tap_cb_inner(CGEventTapProxy proxy, CGEventType type, CGEventR
     if (vkey) {
         if (type == kCGEventKeyDown && !CGEventGetIntegerValueField(e, kCGKeyboardEventAutorepeat)) {
             bool upKey = kc == 126;
-            dispatch_async(gQueue, ^{ gGen++; mc_key(upKey, read_conf()); });
+            // 다른 이동(Ctrl+숫자가 Mission Control 잠김을 기다리는 중 등)으로 작업 줄이 막혀 있는 동안 누른 Ctrl+↑ 가
+            // 줄에 쌓였다가 나중에 한꺼번에 돌아서, 열고 닫기를 몇 번이나 반복했음 (로그: 80ms 간격으로 8번).
+            // → 줄에 더 새로 누른 게 있으면 이건 건너뛰고(마지막 것만), 누른 지 0.4초 넘게 지난 것도 버림
+            double pressed = now_s();
+            atomic_fetch_add(&gMcPending, 1);
+            dispatch_async(gQueue, ^{
+                int left = atomic_fetch_sub(&gMcPending, 1) - 1;
+                double late = now_s() - pressed;
+                if (left > 0) { LOG("%s 건너뜀 (그 뒤에 또 누름)\n", upKey ? "Ctrl+↑" : "Ctrl+↓"); return; }
+                if (late > 0.4) { LOG("%s 버림 (다른 이동 때문에 %.0fms 늦게 차례가 옴)\n", upKey ? "Ctrl+↑" : "Ctrl+↓", late * 1000); return; }
+                gGen++; mc_key(upKey, read_conf());
+            });
         }
         return NULL;
     }
@@ -1688,6 +1700,9 @@ static void app_activated(int pid, double t) {
     if (t < gLastSpaceChange + APP_IGNORE_S) SKIP("데스크탑이 %.0fms 전에 이미 바뀜 → 무시\n", (t - gLastSpaceChange) * 1000);
     if (!sys_switch_off()) SKIP("시스템 설정이 아직 켜져 있어서 안 함\n");
     if (overlay_state() != 0) SKIP("Mission Control 이 열려 있음 → macOS 에 맡김\n");
+    // Mission Control 을 닫으면 macOS 가 앱 하나를 다시 켜는데, 그걸 '앱을 눌렀다'로 보고 다른 데스크탑으로 넘겨 버렸음
+    // (로그: Ctrl+↑ 로 닫은 36ms 뒤 '앱 눌러 이동 → 2번', 끝 데스크탑으로 가기도 함) → 열고 닫은 직후 0.8초는 무시
+    if (t < gMcMovedAt + 0.8) { LOG("앱 켜짐 pid %d: Mission Control 을 %.0fms 전에 열거나 닫아서 무시\n", pid, (t - gMcMovedAt) * 1000); return; }
     int desktop = 0, kind = app_target(pid, &desktop);
     if (kind == APP_NONE) SKIP("지금 데스크탑에 창이 있거나 갈 곳 없음 → 그대로\n");
     #undef SKIP
