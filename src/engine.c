@@ -1112,50 +1112,9 @@ static int mc_thumb_at(CGPoint p) {
     return hit;
 }
 
-// Mission Control 에서 창을 끌어 데스크탑 칸에 놓으면, 창이 그 칸으로 줄어드는 macOS 애니메이션(느림, 속도 설정 없음)을
-// 기다리지 않고 놓자마자 빠르게 닫음. 옮기는 건 놓는 순간 정해져서 닫아도 창은 그 데스크탑으로 감. 지금 데스크탑에 그대로 남음.
-// 바로 닫으면 옮기기가 취소됨(확인함) → 지금 데스크탑의 창 중 하나가 실제로 다른 데스크탑으로 넘어간 걸 본 순간 닫음.
-// 1.2초 안에 안 넘어가면 손대지 않음 (macOS 가 끝까지 하게).
+// Mission Control 에서 창을 끌어 데스크탑 칸에 놓아도 Mission Control 은 그대로 둠 (여러 창을 이어서 옮길 수 있게).
+// 1.4.0~1.4.6 은 놓자마자 닫았는데, 그러면 창을 하나 옮길 때마다 다시 열어야 해서 불편했음
 static bool gMcTrack = false; static CGPoint gMcTrackStart;
-static _Atomic uint64_t gDropGen = 0;
-static void mc_drop_watch(uint64_t gen) {
-    double t0 = now_s();
-    int cid = CGSMainConnectionID(); uint64_t cur = CGSGetActiveSpace(cid);
-    // 지금 데스크탑에 있는 일반 창들
-    CGWindowID wids[128]; int n = 0;
-    CFArrayRef list = CGWindowListCopyWindowInfo(kCGWindowListOptionAll | kCGWindowListExcludeDesktopElements, kCGNullWindowID);
-    for (CFIndex i = 0; list && i < CFArrayGetCount(list) && n < 128; i++) {
-        CFDictionaryRef w = CFArrayGetValueAtIndex(list, i);
-        int layer = -1; CFNumberRef ln = CFDictionaryGetValue(w, kCGWindowLayer); if (ln) CFNumberGetValue(ln, kCFNumberIntType, &layer);
-        if (layer != 0) continue;
-        CGWindowID wid = 0; CFNumberRef wn = CFDictionaryGetValue(w, kCGWindowNumber); if (wn) CFNumberGetValue(wn, kCFNumberIntType, &wid);
-        CFArrayRef one = spaces_of(cid, &wid, 1);
-        if (one && CFArrayGetCount(one) == 1 && has_space(one, cur)) wids[n++] = wid;
-        if (one) CFRelease(one);
-    }
-    if (list) CFRelease(list);
-    if (gDebug) LOG("  놓음 감시: 지금 데스크탑 창 %d개\n", n);
-    for (int k = 0; k < 120; k++) {                           // 10ms 마다, 최대 1.2초
-        if (gen != gDropGen) return;                          // 그사이 또 놓음 → 새 감시가 맡음
-        for (int i = 0; i < n; i++) {
-            CFArrayRef one = spaces_of(cid, &wids[i], 1);
-            bool moved = one && CFArrayGetCount(one) > 0 && !has_space(one, cur);
-            if (one) CFRelease(one);
-            if (!moved) continue;
-            double ms = (now_s() - t0) * 1000;
-            dispatch_async(gQueue, ^{
-                if (overlay_state() != 1) { LOG("MC 창 옮겨짐 (%.0fms) — 이미 닫혀 있음\n", ms); return; }   // 큐가 밀린 사이 닫혔으면 안 보냄
-                Conf c = read_conf(); gMcSign = c.mc_sign; gMcSpeed = c.mc_speed; gMcPush = c.mc_push;
-                gMcMaybe = false; gMcOpenedAt = -1000;
-                send_v(false); mc_mark(0);
-                LOG("MC 창이 데스크탑으로 옮겨짐 (놓고 %.0fms) → 빠르게 닫음\n", ms);
-            });
-            return;
-        }
-        usleep(10000);
-    }
-    LOG("MC 놓음: 1.2초 안에 옮겨진 창을 못 봄 → 그대로 둠\n");
-}
 
 static void mcc_clear(void) {
     if (gMcc.down) CFRelease(gMcc.down); if (gMcc.title) CFRelease(gMcc.title); if (gMcc.btn) CFRelease(gMcc.btn); if (gMcc.ident) CFRelease(gMcc.ident);
@@ -1213,11 +1172,7 @@ static CGEventRef click_cb_inner(CGEventType type, CGEventRef e) {
         gMcTrack = false;
         if (hypot(p.x - gMcTrackStart.x, p.y - gMcTrackStart.y) >= 5) {
             int th = mc_thumb_at(p);
-            if (gDebug) LOG("MC 끌어서 놓음 %.0f,%.0f → %s\n", p.x, p.y, th >= 0 ? "데스크탑 칸 위" : "칸 밖이라 그대로");
-            if (th >= 0) {
-                uint64_t g = ++gDropGen;
-                dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), ^{ mc_drop_watch(g); });
-            }
+            if (gDebug) LOG("MC 끌어서 놓음 %.0f,%.0f → %s (Mission Control 은 그대로 둠)\n", p.x, p.y, th >= 0 ? "데스크탑 칸 위" : "칸 밖");
         }
         return e;
     }
