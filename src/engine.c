@@ -1645,6 +1645,11 @@ static int app_target(int pid, int *arg) {
     return r;
 }
 static _Atomic double gLastActivate = 0; static _Atomic int gLastActivatePid = 0;
+// Cmd+H(가리기)·Cmd+Q(끄기)로 앞 앱이 사라지면 macOS 가 다른 앱을 대신 켜는데, 그걸 '앱을 눌렀다'로 보고
+// 그 앱 창이 있는 다른 데스크탑으로 넘겨 버렸음 → 앞 앱이 가려지거나 꺼진 앞뒤 0.5초 안에 켜진 앱은 무시
+#define APP_GONE_S 0.5
+static _Atomic double gAppGoneAt = -10;
+static bool app_gone_near(double t) { double g = gAppGoneAt; return g > t - APP_GONE_S && g < t + APP_GONE_S; }
 static void app_activated(int pid, double t) {
     gLastActivate = t; gLastActivatePid = pid;
     Conf c = read_conf();                                     // 설정 읽기 + 자연스러운 스크롤 갱신 (이때 환경설정도 새로 읽음)
@@ -1658,6 +1663,9 @@ static void app_activated(int pid, double t) {
     // Mission Control 을 닫으면 macOS 가 앱 하나를 다시 켜는데, 그걸 '앱을 눌렀다'로 보고 다른 데스크탑으로 넘겨 버렸음
     // (로그: Ctrl+↑ 로 닫은 36ms 뒤 '앱 눌러 이동 → 2번', 끝 데스크탑으로 가기도 함) → 열고 닫은 직후 0.8초는 무시
     if (t < gMcMovedAt + 0.8) { LOG("앱 켜짐 pid %d: Mission Control 을 %.0fms 전에 열거나 닫아서 무시\n", pid, (t - gMcMovedAt) * 1000); return; }
+    // 가리기·끄기 알림이 켜짐 알림보다 조금 늦게 올 때가 있어서 잠깐 기다렸다 봄
+    if (!app_gone_near(t)) usleep(60000);
+    if (app_gone_near(t)) { LOG("앱 켜짐 pid %d: 앞 앱을 가리거나 꺼서 macOS 가 켠 앱 → 무시\n", pid); return; }
     int desktop = 0, kind = app_target(pid, &desktop);
     if (kind == APP_NONE) SKIP("지금 데스크탑에 창이 있거나 갈 곳 없음 → 그대로\n");
     #undef SKIP
@@ -1668,6 +1676,7 @@ static void app_activated(int pid, double t) {
     }
     dispatch_async(gQueue, ^{
         if (gLastOwnSwitch > t || gLastSpaceChange > t) return;   // 그사이 다른 이동이 있었음 (Mission Control 에서 고른 경우 등)
+        if (app_gone_near(t)) { LOG("앱 켜짐 pid %d: 앞 앱을 가리거나 꺼서 macOS 가 켠 앱 → 무시\n", pid); return; }
         uint64_t gen = ++gGen;
         if (desktop > 0) LOG("앱 눌러 이동: pid %d → %d번 데스크탑\n", pid, desktop);
         else LOG("앱 눌러 이동: pid %d → 전체 화면 칸 (칸 %d)\n", pid, -desktop);
@@ -1697,6 +1706,7 @@ void engine_app_activated(int pid) {
     dispatch_async(gAppQ, ^{ app_activated(pid, t); });
 }
 void engine_set_app_jumped(void (*cb)(int pid)) { gAppJumped = cb; }
+void engine_app_gone(void) { gAppGoneAt = now_s(); }
 void engine_set_app_handoff(void (*cb)(int pid)) { gAppHandoff = cb; }
 void engine_space_changed(void) {
     double t = now_s();

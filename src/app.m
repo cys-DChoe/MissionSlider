@@ -348,6 +348,8 @@ static NSImage *make_icon(void) {
         NSRunningApplication *ra = note.userInfo[NSWorkspaceApplicationKey];
         if (ra) engine_app_activated(ra.processIdentifier);  // 판단·이동은 엔진이 뒤에서 함
     }];
+    for (NSNotificationName n in @[ NSWorkspaceDidHideApplicationNotification, NSWorkspaceDidTerminateApplicationNotification ])
+        [wc addObserverForName:n object:nil queue:nil usingBlock:^(NSNotification *note) { engine_app_gone(); }];
     [wc addObserverForName:NSWorkspaceActiveSpaceDidChangeNotification object:nil queue:nil usingBlock:^(NSNotification *note) {
         engine_space_changed();
         self.item.button.image = make_icon();   // 아이콘의 데스크탑 줄을 지금 위치로
