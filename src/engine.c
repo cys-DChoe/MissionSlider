@@ -1432,6 +1432,7 @@ static void drag_mouse(CGEventType type, CGPoint p, bool alt, bool on) {
 
 // 마우스는 따로 '보기만 하는' 탭으로 받음 → macOS 가 우리를 기다리지 않아서 마우스가 늦어질 일이 없음
 static CFMachPortRef gMouseTap;
+static _Atomic double gUpAt = -10; static _Atomic float gUpX = 0, gUpY = 0;   // 마지막으로 왼쪽 버튼을 뗀 때와 자리 (Dock 을 눌렀는지 보는 용)
 static CGEventRef mouse_cb(CGEventTapProxy proxy, CGEventType type, CGEventRef e, void *u) {
     if (type == kCGEventTapDisabledByTimeout || type == kCGEventTapDisabledByUserInput) {
         CGEventTapEnable(gMouseTap, true); return e;
@@ -1440,6 +1441,7 @@ static CGEventRef mouse_cb(CGEventTapProxy proxy, CGEventType type, CGEventRef e
         bool on = false;
         if (type == kCGEventLeftMouseDown) { Conf c = conf_cached(); on = c.enabled && c.drag_switch; }
         bool alt = (CGEventGetFlags(e) & kCGEventFlagMaskAlternate) != 0;
+        if (type == kCGEventLeftMouseUp) { CGPoint p = CGEventGetLocation(e); gUpX = (float)p.x; gUpY = (float)p.y; gUpAt = now_s(); }
         drag_mouse(type, CGEventGetLocation(e), alt, on);
     }
     return e;                                                 // 마우스 이벤트는 항상 그대로
@@ -1650,6 +1652,24 @@ static _Atomic double gLastActivate = 0; static _Atomic int gLastActivatePid = 0
 #define APP_GONE_S 0.5
 static _Atomic double gAppGoneAt = -10;
 static bool app_gone_near(double t) { double g = gAppGoneAt; return g > t - APP_GONE_S && g < t + APP_GONE_S; }
+// t 에 켜진 앱이 방금 Dock 아이콘을 눌러서 켜진 것이면 누른(뗀) 때, 아니면 0. 클릭 한 번은 한 번만 씀
+#define DOCK_CLICK_S 0.6
+static double dock_click_before(double t) {
+    static double used = 0;                                   // gAppQ 에서만 부름
+    double up = gUpAt;
+    if (up == used || up > t || t - up > DOCK_CLICK_S) return 0;
+    AXUIElementRef sys = AXUIElementCreateSystemWide(), el = NULL; bool dock = false;
+    AXUIElementSetMessagingTimeout(sys, 0.05f);               // Dock 이 늦게 답하면 그냥 원래 길로
+    if (AXUIElementCopyElementAtPosition(sys, gUpX, gUpY, &el) == kAXErrorSuccess && el) {
+        CFTypeRef role = NULL;
+        if (AXUIElementCopyAttributeValue(el, kAXRoleAttribute, &role) == kAXErrorSuccess && role) { dock = CFEqual(role, CFSTR("AXDockItem")); CFRelease(role); }
+        CFRelease(el);
+    }
+    CFRelease(sys);
+    if (!dock) return 0;
+    used = up;
+    return up;
+}
 static void app_activated(int pid, double t) {
     gLastActivate = t; gLastActivatePid = pid;
     Conf c = read_conf();                                     // 설정 읽기 + 자연스러운 스크롤 갱신 (이때 환경설정도 새로 읽음)
@@ -1664,8 +1684,10 @@ static void app_activated(int pid, double t) {
     // (로그: Ctrl+↑ 로 닫은 36ms 뒤 '앱 눌러 이동 → 2번', 끝 데스크탑으로 가기도 함) → 열고 닫은 직후 0.8초는 무시
     if (t < gMcMovedAt + 0.8) { LOG("앱 켜짐 pid %d: Mission Control 을 %.0fms 전에 열거나 닫아서 무시\n", pid, (t - gMcMovedAt) * 1000); return; }
     // 가리기·끄기 알림이 켜짐 알림보다 조금 늦게 올 때가 있어서 잠깐 기다렸다 봄
-    if (!app_gone_near(t)) usleep(60000);
-    if (app_gone_near(t)) { LOG("앱 켜짐 pid %d: 앞 앱을 가리거나 꺼서 macOS 가 켠 앱 → 무시\n", pid); return; }
+    // Dock 아이콘을 눌러서 켜진 앱은 이유가 분명하니 안 기다림 (누른 뒤에 가리거나 끈 경우만 무시)
+    double click = dock_click_before(t);
+    if (!click && !app_gone_near(t)) usleep(60000);
+    if (app_gone_near(t) && gAppGoneAt >= click) { LOG("앱 켜짐 pid %d: 앞 앱을 가리거나 꺼서 macOS 가 켠 앱 → 무시\n", pid); return; }
     int desktop = 0, kind = app_target(pid, &desktop);
     if (kind == APP_NONE) SKIP("지금 데스크탑에 창이 있거나 갈 곳 없음 → 그대로\n");
     #undef SKIP
@@ -1676,8 +1698,9 @@ static void app_activated(int pid, double t) {
     }
     dispatch_async(gQueue, ^{
         if (gLastOwnSwitch > t || gLastSpaceChange > t) return;   // 그사이 다른 이동이 있었음 (Mission Control 에서 고른 경우 등)
-        if (app_gone_near(t)) { LOG("앱 켜짐 pid %d: 앞 앱을 가리거나 꺼서 macOS 가 켠 앱 → 무시\n", pid); return; }
+        if (app_gone_near(t) && gAppGoneAt >= click) { LOG("앱 켜짐 pid %d: 앞 앱을 가리거나 꺼서 macOS 가 켠 앱 → 무시\n", pid); return; }
         uint64_t gen = ++gGen;
+        if (click) LOG("Dock 누름: %.0fms 뒤 앱 켜짐, %.0fms 뒤 넘김 시작\n", (t - click) * 1000, (now_s() - click) * 1000);
         if (desktop > 0) LOG("앱 눌러 이동: pid %d → %d번 데스크탑\n", pid, desktop);
         else LOG("앱 눌러 이동: pid %d → 전체 화면 칸 (칸 %d)\n", pid, -desktop);
         jump_step(gen, desktop, 0);

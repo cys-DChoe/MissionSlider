@@ -157,8 +157,9 @@ static void app_jumped(int pid) {
         gRefocusPid = pid; gRefocusUntil = NSProcessInfo.processInfo.systemUptime + 1.5;
     });
 }
-// 데스크탑이 바뀔 때마다 0.25초 기다렸다가(여러 칸 건너뛰는 중이면 마지막에 한 번),
-// 누른 앱 창이 지금 화면에 있을 때만 한 번 앞으로 가져오고 끝냄. (다른 데스크탑으로 또 넘어갔으면 건드리지 않음)
+// 데스크탑이 바뀌면 누른 앱 창이 지금 화면에 있을 때만 앞으로 가져옴. (다른 데스크탑으로 또 넘어갔으면 건드리지 않음)
+// macOS 는 바뀌었다는 알림과 거의 같은 때 그 데스크탑의 맨 앞 앱을 켬 → 0.04초 뒤 바로 가져오고,
+// 그 뒤에 macOS 가 다른 앱을 켰을 수 있어서 0.25초 뒤 한 번 더 봄 (전에는 0.25초를 다 기다려서 누른 앱이 늦게 나왔음)
 static unsigned gRefocusGen;
 static BOOL pid_has_onscreen_window(pid_t pid) {
     CFArrayRef list = CGWindowListCopyWindowInfo(kCGWindowListOptionOnScreenOnly | kCGWindowListExcludeDesktopElements, kCGNullWindowID);
@@ -174,14 +175,15 @@ static void space_changed(void) {
     if (!gRefocusPid) return;
     if (NSProcessInfo.processInfo.systemUptime > gRefocusUntil) { gRefocusPid = 0; return; }
     unsigned gen = ++gRefocusGen;
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 250 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
-        if (gen != gRefocusGen || !gRefocusPid) return;
-        pid_t pid = gRefocusPid;
-        if (!pid_has_onscreen_window(pid)) return;          // 그 앱 창이 없는 데스크탑이면 그대로 둠
-        gRefocusPid = 0;                                     // 한 번만
-        NSRunningApplication *ra = [NSRunningApplication runningApplicationWithProcessIdentifier:pid];
-        if (ra && !ra.terminated && !ra.active) [ra activateWithOptions:0];
-    });
+    pid_t pid = gRefocusPid;
+    for (int i = 0; i < 2; i++)
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (i ? 250 : 40) * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
+            if (gen != gRefocusGen || gRefocusPid != pid) return;
+            if (!pid_has_onscreen_window(pid)) return;      // 그 앱 창이 없는 데스크탑이면 그대로 둠
+            if (i) gRefocusPid = 0;                          // 두 번째까지 봤으면 끝
+            NSRunningApplication *ra = [NSRunningApplication runningApplicationWithProcessIdentifier:pid];
+            if (ra && !ra.terminated && !ra.active) [ra activateWithOptions:0];
+        });
 }
 
 // ───────────── 메뉴 막대 아이콘 ─────────────
