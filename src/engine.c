@@ -20,6 +20,7 @@
 
 // 로그 한 줄마다 앞에 시각(시:분:초.밀리초)을 붙임 — "느렸던 그때" 를 찾기 위해
 #include <stdarg.h>
+#include <limits.h>
 // 한 줄을 다 만든 뒤 한 번에 씀 (여러 스레드가 동시에 찍어도 줄이 섞이지 않게)
 static void log_line(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 static void log_line(const char *fmt, ...) {
@@ -1433,6 +1434,7 @@ static void drag_mouse(CGEventType type, CGPoint p, bool alt, bool on) {
 // 마우스는 따로 '보기만 하는' 탭으로 받음 → macOS 가 우리를 기다리지 않아서 마우스가 늦어질 일이 없음
 static CFMachPortRef gMouseTap;
 static _Atomic double gUpAt = -10; static _Atomic float gUpX = 0, gUpY = 0;   // 마지막으로 왼쪽 버튼을 뗀 때와 자리 (Dock 을 눌렀는지 보는 용)
+static _Atomic int gFloatPid; static dispatch_queue_t gAppQ; static void float_dock_click(double up);
 static CGEventRef mouse_cb(CGEventTapProxy proxy, CGEventType type, CGEventRef e, void *u) {
     if (type == kCGEventTapDisabledByTimeout || type == kCGEventTapDisabledByUserInput) {
         CGEventTapEnable(gMouseTap, true); return e;
@@ -1441,7 +1443,8 @@ static CGEventRef mouse_cb(CGEventTapProxy proxy, CGEventType type, CGEventRef e
         bool on = false;
         if (type == kCGEventLeftMouseDown) { Conf c = conf_cached(); on = c.enabled && c.drag_switch; }
         bool alt = (CGEventGetFlags(e) & kCGEventFlagMaskAlternate) != 0;
-        if (type == kCGEventLeftMouseUp) { CGPoint p = CGEventGetLocation(e); gUpX = (float)p.x; gUpY = (float)p.y; gUpAt = now_s(); }
+        if (type == kCGEventLeftMouseUp) { CGPoint p = CGEventGetLocation(e); gUpX = (float)p.x; gUpY = (float)p.y; double up = now_s(); gUpAt = up;
+            if (gFloatPid) dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 100 * NSEC_PER_MSEC), gAppQ, ^{ float_dock_click(up); }); }
         drag_mouse(type, CGEventGetLocation(e), alt, on);
     }
     return e;                                                 // 마우스 이벤트는 항상 그대로
@@ -1488,6 +1491,7 @@ void engine_key(int kc) {
     if (kc == 126 || kc == 125) mc_press(kc == 126); else move_press(kc, false);
 }
 
+static _Atomic double gCmdTabAt = -100;                       // 마지막으로 Cmd+Tab 을 누른 때 (앱을 직접 고른 건지 보는 용)
 static CGEventRef tap_cb_inner(CGEventTapProxy proxy, CGEventType type, CGEventRef e, void *u);
 static CGEventRef tap_cb(CGEventTapProxy proxy, CGEventType type, CGEventRef e, void *u) {
     double t0 = now_s();
@@ -1502,6 +1506,7 @@ static CGEventRef tap_cb_inner(CGEventTapProxy proxy, CGEventType type, CGEventR
     }
     if (type != kCGEventKeyDown && type != kCGEventKeyUp) return trackpad(e);
     int64_t kc = CGEventGetIntegerValueField(e, kCGKeyboardEventKeycode);
+    if (kc == 48 && type == kCGEventKeyDown && (CGEventGetFlags(e) & kCGEventFlagMaskCommand)) gCmdTabAt = now_s();
     int desktop = desktop_of(kc);
     bool vkey = kc == 126 || kc == 125;                       // ↑ ↓
     // Mission Control 키(F3, 키코드 160)로 연 경우도 클릭을 빠르게 처리하게: 열린 걸 확인하면 클릭 탭을 켬
@@ -1690,8 +1695,31 @@ static double dock_click_before(double t) {
     used = up;
     return up;
 }
+// 유튜브 PIP 처럼 위에 떠 있는 창이 지금 화면에 보이는지 (층 1~19. 메뉴·상태 막대·툴팁은 그 위라서 빠짐)
+// PIP 도 브라우저 창이라, 정지 버튼만 눌러도 브라우저가 켜지고 본창이 있는 데스크탑으로 넘겨 버렸음
+static bool has_floating(int pid) {
+    CFArrayRef list = CGWindowListCopyWindowInfo(kCGWindowListOptionOnScreenOnly | kCGWindowListExcludeDesktopElements, kCGNullWindowID);
+    if (!list) return false;
+    bool yes = false;
+    for (CFIndex i = 0; i < CFArrayGetCount(list) && !yes; i++) {
+        CFDictionaryRef w = CFArrayGetValueAtIndex(list, i);
+        int64_t layer = 0, wp = 0;
+        if (!num_int(w, kCGWindowOwnerPID, &wp) || wp != pid) continue;
+        if (!num_int(w, kCGWindowLayer, &layer) || layer < 1 || layer > 19) continue;
+        CFNumberRef an = CFDictionaryGetValue(w, kCGWindowAlpha); double alpha = 1;
+        if (an) CFNumberGetValue(an, kCFNumberDoubleType, &alpha);
+        CGRect r; CFDictionaryRef bd = CFDictionaryGetValue(w, kCGWindowBounds);
+        yes = alpha > 0 && bd && CGRectMakeWithDictionaryRepresentation(bd, &r) && r.size.width >= APP_MIN_W && r.size.height >= APP_MIN_H;
+    }
+    CFRelease(list);
+    return yes;
+}
+#define CMDTAB_S 10.0      // Cmd 를 누른 채 고르는 시간까지 봐줌. 그사이 마우스를 눌렀으면 Cmd+Tab 으로 안 봄
+static _Atomic int gFloatPid;                                 // 떠 있는 창 때문에 안 넘기고 켜진 채로 둔 앱
 static void app_activated(int pid, double t) {
-    gLastActivate = t; gLastActivatePid = pid;
+    gLastActivate = t; gLastActivatePid = pid; gFloatPid = 0;
+    double tab = gCmdTabAt; gCmdTabAt = -100;                 // Cmd+Tab 한 번은 켜짐 한 번에만 씀
+    bool cmdTab = tab <= t && t - tab < CMDTAB_S && tab > gUpAt;
     Conf c = read_conf();                                     // 설정 읽기 + 자연스러운 스크롤 갱신 (이때 환경설정도 새로 읽음)
     if (!c.enabled || !c.app_switch || !gTap) return;
     // 무시하는 경우도 debug = on 이면 이유를 남김 (가끔 늦게 넘어가는 원인 찾기용)
@@ -1706,6 +1734,13 @@ static void app_activated(int pid, double t) {
     // 가리기·끄기 알림이 켜짐 알림보다 조금 늦게 올 때가 있어서 잠깐 기다렸다 봄
     // Dock 아이콘을 눌러서 켜진 앱은 이유가 분명하니 안 기다림 (누른 뒤에 가리거나 끈 경우만 무시)
     double click = dock_click_before(t);
+    // 떠 있는 창이 여기 보이는 앱은 Dock·Cmd+Tab 으로 직접 고른 때만 넘김.
+    // (PIP 를 눌렀거나, 알림이 닫히며 macOS 가 '여기 창이 있는 앱'으로 보고 켠 것일 수 있음)
+    if (!click && !cmdTab && has_floating(pid)) {
+        gFloatPid = pid;
+        LOG("앱 켜짐 pid %d: 떠 있는 창(PIP 등)이 여기 있고 직접 고른 게 아님 → 그대로 (마지막 클릭 %.0fms 전)\n", pid, (t - gUpAt) * 1000);
+        return;
+    }
     if (!click && !app_gone_near(t)) usleep(60000);
     if (app_gone_near(t) && gAppGoneAt >= click) { LOG("앱 켜짐 pid %d: 앞 앱을 가리거나 꺼서 macOS 가 켠 앱 → 무시\n", pid); return; }
     int desktop = 0, kind = app_target(pid, &desktop);
@@ -1723,9 +1758,34 @@ static void app_activated(int pid, double t) {
         if (click) LOG("Dock 누름: %.0fms 뒤 앱 켜짐, %.0fms 뒤 넘김 시작\n", (t - click) * 1000, (now_s() - click) * 1000);
         if (desktop > 0) LOG("앱 눌러 이동: pid %d → %d번 데스크탑\n", pid, desktop);
         else LOG("앱 눌러 이동: pid %d → 전체 화면 칸 (칸 %d)\n", pid, -desktop);
+        if (gDebug) LOG("  고른 방법: %s (마지막 클릭 %.0fms 전, 자리 %.0f,%.0f)\n", click ? "Dock" : cmdTab ? "Cmd+Tab" : "그 밖(알림 등)", (t - gUpAt) * 1000, (float)gUpX, (float)gUpY);
         jump_step(gen, desktop, 0);
         if (gAppJumped && gLastOwnSwitch > t) gAppJumped(pid);   // 실제로 넘겼으면 앱 쪽에 알려 줌
     });
+}
+
+// PIP 를 눌러서 이미 켜져 있는 앱은 Dock 에서 눌러도 '켜짐' 알림이 안 옴 → 그 앱의 Dock 아이콘을 누르면 켜진 것과 같이 처리
+static void float_dock_click(double up) {
+    int pid = gFloatPid;
+    if (!pid || gUpAt != up) return;
+    char path[PROC_PIDPATHINFO_MAXSIZE] = "", item[PATH_MAX] = "";
+    if (proc_pidpath(pid, path, sizeof path) <= 0) return;
+    AXUIElementRef sys = AXUIElementCreateSystemWide(), el = NULL;
+    AXUIElementSetMessagingTimeout(sys, 0.05f);
+    if (AXUIElementCopyElementAtPosition(sys, gUpX, gUpY, &el) == kAXErrorSuccess && el) {
+        CFTypeRef role = NULL, url = NULL;
+        AXUIElementCopyAttributeValue(el, kAXRoleAttribute, &role);
+        if (role && CFEqual(role, CFSTR("AXDockItem")) && AXUIElementCopyAttributeValue(el, kAXURLAttribute, &url) == kAXErrorSuccess
+            && url && CFGetTypeID(url) == CFURLGetTypeID())
+            CFURLGetFileSystemRepresentation(url, true, (UInt8 *)item, sizeof item);
+        if (role) CFRelease(role);
+        if (url) CFRelease(url);
+        CFRelease(el);
+    }
+    CFRelease(sys);
+    size_t n = strlen(item);
+    while (n && item[n - 1] == '/') item[--n] = 0;
+    if (n && strncmp(path, item, n) == 0 && path[n] == '/') app_activated(pid, now_s());
 }
 
 // ───────────── 앱(app.m)에서 부르는 함수 ─────────────
