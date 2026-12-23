@@ -1448,6 +1448,46 @@ static CGEventRef mouse_cb(CGEventTapProxy proxy, CGEventType type, CGEventRef e
 }
 
 static _Atomic int gMcPending = 0;                            // 작업 줄에 쌓여 있는 Ctrl+↑/↓ 수
+// Ctrl+↑/↓ 를 새로 누름
+static void mc_press(bool upKey) {
+    // 다른 이동(Ctrl+숫자가 Mission Control 잠김을 기다리는 중 등)으로 작업 줄이 막혀 있는 동안 누른 Ctrl+↑ 가
+    // 줄에 쌓였다가 나중에 한꺼번에 돌아서, 열고 닫기를 몇 번이나 반복했음 (로그: 80ms 간격으로 8번).
+    // → 줄에 더 새로 누른 게 있으면 이건 건너뛰고(마지막 것만), 누른 지 0.4초 넘게 지난 것도 버림
+    double pressed = now_s();
+    atomic_fetch_add(&gMcPending, 1);
+    dispatch_async(gQueue, ^{
+        int left = atomic_fetch_sub(&gMcPending, 1) - 1;
+        double late = now_s() - pressed;
+        if (left > 0) { LOG("%s 건너뜀 (그 뒤에 또 누름)\n", upKey ? "Ctrl+↑" : "Ctrl+↓"); return; }
+        if (late > 0.4) { LOG("%s 버림 (다른 이동 때문에 %.0fms 늦게 차례가 옴)\n", upKey ? "Ctrl+↑" : "Ctrl+↓", late * 1000); return; }
+        gGen++; mc_key(upKey, read_conf());
+    });
+}
+// Ctrl+←/→, Ctrl+숫자를 누름
+static void move_press(int64_t kc, bool held) {
+    int desktop = desktop_of(kc);
+    uint64_t gen = ++gGen; gKeyAt = now_s();                  // 진행 중인 숫자 이동은 여기서 멈춤
+    if (desktop) dispatch_async(gQueue, ^{ jump_step(gen, desktop, 0); });
+    else {
+        bool key_right = kc == 124;
+        dispatch_async(gQueue, ^{ nav_step(gen, key_right, held, key_right ? "Ctrl+→" : "Ctrl+←"); });
+    }
+}
+// 비밀번호 칸(보안 입력)에서는 탭이 키를 못 받아서 securekeys.m 이 단축키로 받아 여기로 넘김. 조건은 탭과 같음
+bool engine_debug(void) { return gDebug; }
+bool engine_key_wanted(int kc) {
+    Conf c = read_conf();
+    if (!c.enabled) return false;
+    if (kc == 126 || kc == 125) return c.mc;
+    int d = desktop_of(kc);
+    return kc == 123 || kc == 124 || (d && (d <= gKeys || d <= desktop_count()));
+}
+void engine_key(int kc) {
+    if (!engine_key_wanted(kc)) return;
+    if (gDebug) LOG("비밀번호 칸에서 단축키로 받음 (키 %d)\n", kc);
+    if (kc == 126 || kc == 125) mc_press(kc == 126); else move_press(kc, false);
+}
+
 static CGEventRef tap_cb_inner(CGEventTapProxy proxy, CGEventType type, CGEventRef e, void *u);
 static CGEventRef tap_cb(CGEventTapProxy proxy, CGEventType type, CGEventRef e, void *u) {
     double t0 = now_s();
@@ -1495,32 +1535,12 @@ static CGEventRef tap_cb_inner(CGEventTapProxy proxy, CGEventType type, CGEventR
     if (!rc.enabled) return e;                                // 메뉴에서 "잠시 끄기" 했으면 그냥 통과
     if (vkey && !rc.mc) return e;                             // Ctrl+↑/↓ 는 mission_control 켰을 때만
     if (vkey) {
-        if (type == kCGEventKeyDown && !CGEventGetIntegerValueField(e, kCGKeyboardEventAutorepeat)) {
-            bool upKey = kc == 126;
-            // 다른 이동(Ctrl+숫자가 Mission Control 잠김을 기다리는 중 등)으로 작업 줄이 막혀 있는 동안 누른 Ctrl+↑ 가
-            // 줄에 쌓였다가 나중에 한꺼번에 돌아서, 열고 닫기를 몇 번이나 반복했음 (로그: 80ms 간격으로 8번).
-            // → 줄에 더 새로 누른 게 있으면 이건 건너뛰고(마지막 것만), 누른 지 0.4초 넘게 지난 것도 버림
-            double pressed = now_s();
-            atomic_fetch_add(&gMcPending, 1);
-            dispatch_async(gQueue, ^{
-                int left = atomic_fetch_sub(&gMcPending, 1) - 1;
-                double late = now_s() - pressed;
-                if (left > 0) { LOG("%s 건너뜀 (그 뒤에 또 누름)\n", upKey ? "Ctrl+↑" : "Ctrl+↓"); return; }
-                if (late > 0.4) { LOG("%s 버림 (다른 이동 때문에 %.0fms 늦게 차례가 옴)\n", upKey ? "Ctrl+↑" : "Ctrl+↓", late * 1000); return; }
-                gGen++; mc_key(upKey, read_conf());
-            });
-        }
+        if (type == kCGEventKeyDown && !CGEventGetIntegerValueField(e, kCGKeyboardEventAutorepeat)) mc_press(kc == 126);
         return NULL;
     }
     if (desktop > gKeys && desktop > desktop_count()) return e;   // keys 번까지는 항상 받음, 그 위는 데스크탑이 있을 때만
     if (type == kCGEventKeyDown) {
-        uint64_t gen = ++gGen; gKeyAt = now_s();              // 진행 중인 숫자 이동은 여기서 멈춤
-        if (desktop) dispatch_async(gQueue, ^{ jump_step(gen, desktop, 0); });
-        else {
-            bool key_right = kc == 124;
-            bool held = CGEventGetIntegerValueField(e, kCGKeyboardEventAutorepeat) != 0;
-            dispatch_async(gQueue, ^{ nav_step(gen, key_right, held, key_right ? "Ctrl+→" : "Ctrl+←"); });
-        }
+        move_press(kc, CGEventGetIntegerValueField(e, kCGKeyboardEventAutorepeat) != 0);
     }
     return NULL;                                              // 원래 Ctrl+←/→, Ctrl+숫자 는 막음
 }

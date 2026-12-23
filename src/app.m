@@ -7,6 +7,7 @@
 #include <signal.h>
 #include "engine.h"
 #include "update.h"
+#include "securekeys.h"
 
 static NSString *conf_dir(void) {
     return [NSHomeDirectory() stringByAppendingPathComponent:@"Library/Application Support/Mission Slider"];
@@ -186,6 +187,37 @@ static void space_changed(void) {
         });
 }
 
+// ───────────── Dock 자동 가리기 시간 ─────────────
+// Dock 의 숨은 설정 두 개 (com.apple.dock). 값이 없으면 macOS 기본.
+//   autohide-delay         = 커서를 끝에 댄 뒤 올라오기 시작할 때까지 기다리는 시간(초). 기본 0.15. 내려갈 때는 기다림 없이 바로 내려감
+//   autohide-time-modifier = 애니메이션 시간 배수. 기본 1. 올라올 때와 내려갈 때 Dock 이 같은 값을 써서 따로 못 정함
+// 실제 시간 = floor(ln(움직이는 거리/2 + 1) + 1) × 60ms × 배수 → 보통 크기 Dock(거리 약 39~107)에서 0.24초 × 배수 (Dock 코드에서 읽은 식)
+// Dock 은 이 값을 켜질 때 한 번만 읽음 (prefchanged 알림으로는 안 바뀜) → 적용하려면 Dock 을 다시 켜야 함. 그래서 "적용" 을 눌러야만 바꿈.
+#ifndef DOCK_ID
+#define DOCK_ID CFSTR("com.apple.dock")
+#endif
+#define DOCK_DELAY   CFSTR("autohide-delay")
+#define DOCK_ANIM    CFSTR("autohide-time-modifier")
+#define DOCK_DELAY_DFLT  0.15
+#define DOCK_ANIM_BASE   0.24                                // 배수 1 일 때 걸리는 시간(초)
+// 값이 없으면 -1
+static double dock_get(CFStringRef key) {
+    CFPreferencesAppSynchronize(DOCK_ID);
+    id v = CFBridgingRelease(CFPreferencesCopyAppValue(key, DOCK_ID));
+    return [v respondsToSelector:@selector(doubleValue)] ? MAX(0, [v doubleValue]) : -1;
+}
+// v < 0 이면 지움 (= macOS 기본)
+static void dock_set(CFStringRef key, double v) {
+    CFPreferencesSetAppValue(key, v < 0 ? NULL : (__bridge CFNumberRef)@(v), DOCK_ID);
+}
+// 저장하고 Dock 을 다시 켬 (끄면 macOS 가 바로 다시 켜 줌). 저장이 안 됐으면 Dock 은 안 건드림
+static BOOL dock_commit(void) {
+    if (!CFPreferencesAppSynchronize(DOCK_ID)) { fprintf(stderr, "Dock 설정 저장 실패\n"); return NO; }
+    for (NSRunningApplication *d in [NSRunningApplication runningApplicationsWithBundleIdentifier:(__bridge NSString *)DOCK_ID])
+        kill(d.processIdentifier, SIGTERM);
+    return YES;
+}
+
 // ───────────── 메뉴 막대 아이콘 ─────────────
 // 슬라이드 시간(초) ↔ slide_speed 값. 영상으로 잰 값 사이를 직선으로 이어서 씀.
 // 0.50 → 10 은 잰 값이 아니라 15(0.44초) 아래로 이어서 추정한 값
@@ -278,6 +310,10 @@ static NSImage *make_icon(void) {
 @property (strong) NSMenuItem *mInstant, *mSlide, *mReverse, *mTrackpad, *mPause, *mStatus, *mLogin, *mFastMC, *mAutoUpdate, *mDrag, *mAppSwitch;
 @property (strong) NSSlider *slider;
 @property (strong) NSTextField *speedLabel;
+@property (strong) NSMenuItem *mDockState, *mDockApply, *mDockReset;
+@property (strong) NSSlider *dockDelay, *dockAnim;           // 0.05초 단위
+@property (strong) NSTextField *dockDelayLabel, *dockAnimLabel;
+@property BOOL dockDelayMoved, dockAnimMoved;                // 메뉴를 연 뒤 슬라이더를 움직였는지 (안 움직인 값은 안 바꿈)
 @property (strong) dispatch_source_t confWatch;              // 설정 폴더 감시 (설정 파일 직접 고침)
 @end
 
@@ -289,6 +325,68 @@ static NSImage *make_icon(void) {
 - (void)header:(NSMenu *)m title:(NSString *)t {
     NSMenuItem *it = [[NSMenuItem alloc] initWithTitle:t action:nil keyEquivalent:@""];
     it.enabled = NO; [m addItem:it];
+}
+// Dock 하위 메뉴의 슬라이더 한 줄 (0 ~ 1초, 0.05초 단위)
+- (NSMenuItem *)dockRow:(NSTextField **)label slider:(NSSlider **)slider left:(NSString *)l right:(NSString *)r {
+    SliderRow *v = [[SliderRow alloc] initWithFrame:NSMakeRect(0, 0, 270, 58)];
+    NSTextField *t = [NSTextField labelWithString:@""];
+    t.frame = NSMakeRect(20, 34, 240, 18); t.font = [NSFont menuFontOfSize:0];
+    NSTextField *a = [NSTextField labelWithString:l], *b = [NSTextField labelWithString:r];
+    a.font = b.font = [NSFont systemFontOfSize:10]; a.textColor = b.textColor = NSColor.secondaryLabelColor;
+    a.frame = NSMakeRect(20, 2, 80, 12); b.frame = NSMakeRect(180, 2, 80, 12); b.alignment = NSTextAlignmentRight;
+    NSSlider *sl = [MSSlider sliderWithValue:0 minValue:0 maxValue:20 target:self action:@selector(dockSlid:)];
+    sl.frame = NSMakeRect(24, 12, 232, 22); sl.continuous = YES;
+    for (NSView *x in @[ t, a, b, sl ]) [v addSubview:x];
+    v.slider = sl; *label = t; *slider = sl;
+    NSMenuItem *it = [[NSMenuItem alloc] init]; it.view = v; return it;
+}
+- (NSMenu *)dockMenu {
+    NSMenu *m = [[NSMenu alloc] init]; m.autoenablesItems = NO;
+    self.mDockState = [[NSMenuItem alloc] initWithTitle:@"" action:nil keyEquivalent:@""];
+    self.mDockState.enabled = NO; [m addItem:self.mDockState];
+    NSTextField *t; NSSlider *s;
+    [m addItem:[self dockRow:&t slider:&s left:@"바로" right:@"1초"]]; self.dockDelayLabel = t; self.dockDelay = s;
+    [m addItem:[self dockRow:&t slider:&s left:@"바로" right:@"1초"]]; self.dockAnimLabel = t; self.dockAnim = s;
+    [m addItem:NSMenuItem.separatorItem];
+    self.mDockApply = [self add:m title:@"적용 (Dock 이 한 번 다시 켜짐)" action:@selector(dockApply:) tag:0];
+    self.mDockReset = [self add:m title:@"macOS 기본값으로 (Dock 이 한 번 다시 켜짐)" action:@selector(dockReset:) tag:0];
+    return m;
+}
+// 메뉴 열 때: 지금 Dock 설정을 읽어서 맞춤
+- (void)dockLoad {
+    double d = dock_get(DOCK_DELAY), a = dock_get(DOCK_ANIM);
+    self.dockDelayMoved = self.dockAnimMoved = NO;
+    self.dockDelay.doubleValue = round((d < 0 ? DOCK_DELAY_DFLT : d) * 20);
+    self.dockAnim.doubleValue  = round((a < 0 ? 1 : a) * DOCK_ANIM_BASE * 20);
+    self.dockDelayLabel.stringValue = d < 0 ? [NSString stringWithFormat:@"올라오기 전 대기  %.2f초 (기본)", DOCK_DELAY_DFLT]
+                                            : [NSString stringWithFormat:@"올라오기 전 대기  %.2f초", d];
+    self.dockAnimLabel.stringValue  = a < 0 ? [NSString stringWithFormat:@"올라오고 내려가는 시간  약 %.2f초 (기본)", DOCK_ANIM_BASE]
+                                            : [NSString stringWithFormat:@"올라오고 내려가는 시간  약 %.2f초", a * DOCK_ANIM_BASE];
+    Boolean ok = false;
+    BOOL hide = CFPreferencesGetAppBooleanValue(CFSTR("autohide"), DOCK_ID, &ok) && ok;
+    self.mDockState.title = hide ? @"Dock 자동 가리기 켜져 있음" : @"Dock 자동 가리기가 꺼져 있음 (켜야 보임)";
+    self.mDockApply.enabled = NO;
+    self.mDockReset.enabled = d >= 0 || a >= 0;
+}
+- (void)dockSlid:(NSSlider *)sl {
+    double t = round(sl.doubleValue) / 20;
+    if (sl == self.dockDelay) {
+        self.dockDelayMoved = YES;
+        self.dockDelayLabel.stringValue = [NSString stringWithFormat:@"올라오기 전 대기  %.2f초", t];
+    } else {
+        self.dockAnimMoved = YES;
+        self.dockAnimLabel.stringValue = [NSString stringWithFormat:@"올라오고 내려가는 시간  약 %.2f초", t];
+    }
+    self.mDockApply.enabled = YES;
+}
+- (void)dockApply:(NSMenuItem *)it {
+    if (self.dockDelayMoved) dock_set(DOCK_DELAY, round(self.dockDelay.doubleValue) / 20);
+    if (self.dockAnimMoved)  dock_set(DOCK_ANIM, round(self.dockAnim.doubleValue) / 20 / DOCK_ANIM_BASE);
+    if (dock_commit()) fprintf(stderr, "Dock 가리기: 대기 %.2f, 배수 %.2f (-1 = 기본)\n", dock_get(DOCK_DELAY), dock_get(DOCK_ANIM));
+}
+- (void)dockReset:(NSMenuItem *)it {
+    dock_set(DOCK_DELAY, -1); dock_set(DOCK_ANIM, -1);
+    if (dock_commit()) fprintf(stderr, "Dock 가리기: macOS 기본값으로\n");
 }
 - (void)applicationDidFinishLaunching:(NSNotification *)n {
     self.item = [NSStatusBar.systemStatusBar statusItemWithLength:NSVariableStatusItemLength];
@@ -326,6 +424,8 @@ static NSImage *make_icon(void) {
     self.mFastMC  = [self add:m title:@"Mission Control 빠르게 (Ctrl+↑/↓, 트랙패드)" action:@selector(toggleFastMC:) tag:0];
     self.mDrag    = [self add:m title:@"창 끌어서 화면 끝 → 옆 데스크탑" action:@selector(toggleDrag:) tag:0];
     self.mAppSwitch = [self add:m title:@"앱 누르면 그 데스크탑으로 빠르게" action:@selector(toggleAppSwitch:) tag:0];
+    NSMenuItem *dock = [self add:m title:@"Dock 자동 가리기 시간" action:nil tag:0];
+    dock.submenu = [self dockMenu];
     [m addItem:NSMenuItem.separatorItem];
     self.mLogin   = [self add:m title:@"로그인 시 자동 실행" action:@selector(toggleLogin:) tag:0];
     [self add:m title:@"설정 파일 열기…" action:@selector(openConf:) tag:0];
@@ -349,14 +449,17 @@ static NSImage *make_icon(void) {
     [wc addObserverForName:NSWorkspaceDidActivateApplicationNotification object:nil queue:nil usingBlock:^(NSNotification *note) {
         NSRunningApplication *ra = note.userInfo[NSWorkspaceApplicationKey];
         if (ra) engine_app_activated(ra.processIdentifier);  // 판단·이동은 엔진이 뒤에서 함
+        securekeys_poke();
     }];
     for (NSNotificationName n in @[ NSWorkspaceDidHideApplicationNotification, NSWorkspaceDidTerminateApplicationNotification ])
         [wc addObserverForName:n object:nil queue:nil usingBlock:^(NSNotification *note) { engine_app_gone(); }];
     [wc addObserverForName:NSWorkspaceActiveSpaceDidChangeNotification object:nil queue:nil usingBlock:^(NSNotification *note) {
         engine_space_changed();
+        securekeys_poke();
         self.item.button.image = make_icon();   // 아이콘의 데스크탑 줄을 지금 위치로
         space_changed();
     }];
+    securekeys_start();                                       // 비밀번호 칸에서도 단축키가 되게
     [self startEngine];
     // kill·로그아웃 등으로 SIGTERM/SIGINT/SIGHUP 을 받아도 시스템 설정을 되돌리고 끝냄 (강제 종료·크래시는 다음에 켤 때 되돌림)
     static dispatch_source_t sigs[3];
@@ -368,6 +471,7 @@ static NSImage *make_icon(void) {
         dispatch_source_set_event_handler(sigs[i], ^{
             fprintf(stderr, "신호 %d 받음 → 시스템 설정 되돌리고 종료\n", sig);
             app_switch_restore();
+            securekeys_stop();
             exit(0);
         });
         dispatch_resume(sigs[i]);
@@ -422,6 +526,7 @@ static NSImage *make_icon(void) {
     double t = time_for_speed(sp ? sp.doubleValue : 40.3);
     self.slider.doubleValue = round((0.50 - t) * 100);
     [self showTime:t instant:instant];
+    [self dockLoad];
     self.mReverse.state = conf_on(@"reverse", NO) ? NSControlStateValueOn : NSControlStateValueOff;
     self.mTrackpad.state = conf_on(@"trackpad", NO) ? NSControlStateValueOn : NSControlStateValueOff;
     self.mPause.state = on ? NSControlStateValueOff : NSControlStateValueOn;
@@ -497,7 +602,7 @@ static NSImage *make_icon(void) {
 - (void)checkUpdate:(NSMenuItem *)it { updater_check_now(); }
 - (void)quit:(NSMenuItem *)it { [NSApp terminate:nil]; }
 // 종료할 때 (메뉴, 업데이트, 로그아웃): 바꿔 둔 시스템 설정을 되돌림. 다음에 켜면 다시 끔
-- (void)applicationWillTerminate:(NSNotification *)n { app_switch_restore(); }
+- (void)applicationWillTerminate:(NSNotification *)n { app_switch_restore(); securekeys_stop(); }
 - (void)openConf:(NSMenuItem *)it {
     [NSWorkspace.sharedWorkspace openURL:[NSURL fileURLWithPath:conf_path()]];
 }

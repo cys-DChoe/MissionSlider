@@ -18,3 +18,7 @@ void engine_set_app_handoff(void (*cb)(int pid));
 void engine_space_changed(void);
 // 메뉴 막대 아이콘용: 지금 데스크탑 순서(0부터)와 일반 데스크탑 수. 모르면 false
 bool engine_desktop_pos(int *cur, int *count);
+// 비밀번호 칸에서 단축키로 받은 키 (securekeys.m). wanted: 지금 설정에서 우리가 받는 Ctrl 조합이면 true
+bool engine_key_wanted(int keycode);
+void engine_key(int keycode);
+bool engine_debug(void);
