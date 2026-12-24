@@ -307,7 +307,7 @@ static NSImage *make_icon(void) {
 
 @interface App : NSObject <NSApplicationDelegate, NSMenuDelegate>
 @property (strong) NSStatusItem *item;
-@property (strong) NSMenuItem *mInstant, *mSlide, *mReverse, *mTrackpad, *mPause, *mStatus, *mLogin, *mFastMC, *mAutoUpdate, *mDrag, *mAppSwitch;
+@property (strong) NSMenuItem *mInstant, *mSlide, *mReverse, *mTrackpad, *mPause, *mStatus, *mLogin, *mFastMC, *mAutoUpdate, *mDrag, *mMove, *mAppSwitch;
 @property (strong) NSSlider *slider;
 @property (strong) NSTextField *speedLabel;
 @property (strong) NSMenuItem *mDockState, *mDockApply, *mDockReset;
@@ -423,6 +423,7 @@ static NSImage *make_icon(void) {
     [m addItem:NSMenuItem.separatorItem];
     self.mFastMC  = [self add:m title:@"Mission Control 빠르게 (Ctrl+↑/↓, 트랙패드)" action:@selector(toggleFastMC:) tag:0];
     self.mDrag    = [self add:m title:@"창 끌어서 화면 끝 → 옆 데스크탑" action:@selector(toggleDrag:) tag:0];
+    self.mMove    = [self add:m title:@"지금 창을 다른 데스크탑으로 (Ctrl+Shift+←/→, 숫자)" action:@selector(toggleMove:) tag:0];
     self.mAppSwitch = [self add:m title:@"앱 누르면 그 데스크탑으로 빠르게" action:@selector(toggleAppSwitch:) tag:0];
     NSMenuItem *dock = [self add:m title:@"Dock 자동 가리기 시간" action:nil tag:0];
     dock.submenu = [self dockMenu];
@@ -532,6 +533,7 @@ static NSImage *make_icon(void) {
     self.mPause.state = on ? NSControlStateValueOff : NSControlStateValueOn;
     self.mFastMC.state = conf_on(@"mission_control", NO) ? NSControlStateValueOn : NSControlStateValueOff;
     self.mDrag.state = conf_on(@"drag_switch", YES) ? NSControlStateValueOn : NSControlStateValueOff;
+    self.mMove.state = conf_on(@"move_window", NO) ? NSControlStateValueOn : NSControlStateValueOff;
     self.mAppSwitch.state = conf_on(@"app_switch", NO) ? NSControlStateValueOn : NSControlStateValueOff;
     self.mAutoUpdate.state = auto_update_on() ? NSControlStateValueOn : NSControlStateValueOff;
     self.mLogin.state = SMAppService.mainAppService.status == SMAppServiceStatusEnabled ? NSControlStateValueOn : NSControlStateValueOff;
@@ -573,6 +575,7 @@ static NSImage *make_icon(void) {
 // Mission Control(Ctrl+↑)·앱 Exposé(Ctrl+↓) 빠르게 — 엔진이 빠른 위아래 스와이프 신호를 보냄. 트랙패드는 "트랙패드 스와이프에도 적용"이 켜져 있을 때.
 - (void)toggleFastMC:(NSMenuItem *)it { set_conf(@"mission_control", conf_on(@"mission_control", NO) ? @"off" : @"on"); }
 // 창 끌어서 화면 끝 → 옆 데스크탑 (엔진이 누를 때마다 설정을 읽음)
+- (void)toggleMove:(NSMenuItem *)it { set_conf(@"move_window", conf_on(@"move_window", NO) ? @"off" : @"on"); }
 - (void)toggleDrag:(NSMenuItem *)it { set_conf(@"drag_switch", conf_on(@"drag_switch", YES) ? @"off" : @"on"); }
 // 앱 누르면 그 데스크탑으로 빠르게: 처음 켤 때 무엇이 바뀌는지 알리고 "확인" 을 눌러야 켬
 - (void)toggleAppSwitch:(NSMenuItem *)it {

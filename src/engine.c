@@ -21,6 +21,7 @@
 // 로그 한 줄마다 앞에 시각(시:분:초.밀리초)을 붙임 — "느렸던 그때" 를 찾기 위해
 #include <stdarg.h>
 #include <limits.h>
+#include <dlfcn.h>
 // 한 줄을 다 만든 뒤 한 번에 씀 (여러 스레드가 동시에 찍어도 줄이 섞이지 않게)
 static void log_line(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 static void log_line(const char *fmt, ...) {
@@ -168,7 +169,7 @@ static CGEventRef make(int phase, bool right) {
 // 설정 파일 (~/Library/Application Support/Mission Slider/config.conf) — 키 누를 때마다 읽어서 바로 적용
 static char gConf[1024];
 static int gKeys = 10, gReverse = 0;   // 설정의 keys: 이 번호까지 Ctrl+숫자를 항상 받음 (설정 읽을 때마다 갱신)
-typedef struct { int mode; double speed, slide_speed, slide_push, jump_gap; int jump; double fast_gap; int keys; int reverse; int enabled; int trackpad; int mc; double mc_sign, mc_speed, mc_push; int drag_switch; int app_switch; } Conf;   // mode: 0 instant, 2 slide / jump: 0 step, 1 oneshot, 2 fast
+typedef struct { int mode; double speed, slide_speed, slide_push, jump_gap; int jump; double fast_gap; int keys; int reverse; int enabled; int trackpad; int mc; double mc_sign, mc_speed, mc_push; int drag_switch; int app_switch; int move_window; } Conf;   // mode: 0 instant, 2 slide / jump: 0 step, 1 oneshot, 2 fast
 static Conf read_conf(void) {
     Conf c = { 0, 40.0, 35.0, 0.3, 100.0, 2, 5.0, 10, 0, 1, 0, 0, 1.0, 40.0, 0.3, 1, 0 };
     FILE *f = fopen(gConf, "r"); if (!f) return c;
@@ -198,6 +199,8 @@ static Conf read_conf(void) {
             c.drag_switch = !(strcmp(w, "off") == 0 || strcmp(w, "false") == 0 || strcmp(w, "0") == 0);
         if (sscanf(p, "app_switch = %63s", w) == 1 || sscanf(p, "app_switch=%63s", w) == 1)
             c.app_switch = strcmp(w, "on") == 0 || strcmp(w, "true") == 0 || strcmp(w, "1") == 0;
+        if (sscanf(p, "move_window = %63s", w) == 1 || sscanf(p, "move_window=%63s", w) == 1)
+            c.move_window = strcmp(w, "on") == 0 || strcmp(w, "true") == 0 || strcmp(w, "1") == 0;
         if (sscanf(p, "fast_gap = %lf", &x) == 1 || sscanf(p, "fast_gap=%lf", &x) == 1) c.fast_gap = x;
         if (sscanf(p, "mode = %63s", w) == 1 || sscanf(p, "mode=%63s", w) == 1)
             c.mode = strcmp(w, "instant") == 0 ? 0 : 2;   // 예전 animation 값은 slide 로 처리
@@ -205,6 +208,8 @@ static Conf read_conf(void) {
     fclose(f); gKeys = c.keys; gReverse = c.reverse; refresh_natural(); return c;
 }
 
+static _Atomic int gMoveSeen = 0; static _Atomic uint64_t gMoveFlags = 0;   // 기록용: 우리 '누름' 신호가 실제로 돌아온 수와 그때 수식키
+#define MOVE_TAG 0x4D534D56    // 우리가 만든 마우스 신호 표시 (창 보내기) → 창 끌기·Dock 누름 판단에서 뺌
 static CFMachPortRef gTap;
 static dispatch_queue_t gQueue;
 
@@ -1367,7 +1372,7 @@ static int edge_side(CGPoint p, double *dist) {
     }
     return 0;
 }
-static void drag_check(void);
+static void drag_check(void); static bool move_hops(CFIndex at, CFIndex dest, int desktop);
 // 끝에 대고 가만히 있으면 마우스 이벤트가 안 와서, delay 초 뒤에 한 번 더 봄
 static void drag_recheck_later(double delay) {
     uint64_t gen = gDrag.gen;
@@ -1394,7 +1399,13 @@ static void drag_check(void) {
     bool right = side > 0;
     LOG("창 끌기 → %s 끝 → 옆 데스크탑으로 (끝에 닿고 %.0fms)\n", right ? "오른쪽" : "왼쪽", (t - gDrag.edgeSince) * 1000);
     uint64_t gen = ++gGen;
-    dispatch_async(gQueue, ^{ nav_step(gen, right, false, right ? "창 끌기 →" : "창 끌기 ←"); });   // 끝 칸이면 nav_step 이 막아 줌
+    // 창을 잡고 있는 동안은 Dock 이 우리 스와이프를 버려서 macOS 단축키로 넘김 (move_hops 설명)
+    dispatch_async(gQueue, ^{
+        CFIndex idx, n, desk[16]; int nd;
+        if (gen != gGen || !space_real(&idx, &n, desk, &nd) || (right ? idx + 1 >= n : idx <= 0)) return;   // 끝 칸
+        gNavTarget = -1; gPredTime = 0;
+        move_hops(idx, right ? idx + 1 : idx - 1, 0);
+    });
     drag_recheck_later(DRAG_COOLDOWN);
 }
 static void drag_mouse(CGEventType type, CGPoint p, bool alt, bool on) {
@@ -1436,6 +1447,10 @@ static CFMachPortRef gMouseTap;
 static _Atomic double gUpAt = -10; static _Atomic float gUpX = 0, gUpY = 0;   // 마지막으로 왼쪽 버튼을 뗀 때와 자리 (Dock 을 눌렀는지 보는 용)
 static _Atomic int gFloatPid; static dispatch_queue_t gAppQ; static void float_dock_click(double up);
 static CGEventRef mouse_cb(CGEventTapProxy proxy, CGEventType type, CGEventRef e, void *u) {
+    if (CGEventGetIntegerValueField(e, kCGEventSourceUserData) == MOVE_TAG) {
+        if (type == kCGEventLeftMouseDown) { gMoveSeen++; gMoveFlags = CGEventGetFlags(e); }
+        return e;
+    }
     if (type == kCGEventTapDisabledByTimeout || type == kCGEventTapDisabledByUserInput) {
         CGEventTapEnable(gMouseTap, true); return e;
     }
@@ -1448,6 +1463,199 @@ static CGEventRef mouse_cb(CGEventTapProxy proxy, CGEventType type, CGEventRef e
         drag_mouse(type, CGEventGetLocation(e), alt, on);
     }
     return e;                                                 // 마우스 이벤트는 항상 그대로
+}
+
+static bool window_bounds(CGWindowID wid, CGRect *r); static CFArrayRef spaces_of(int cid, const CGWindowID *wids, int n);
+static bool has_space(CFArrayRef spaces, uint64_t sid); static Conf conf_cached(void);
+// ───────────── 지금 창을 다른 데스크탑으로 (Ctrl+Shift+←/→, Ctrl+Shift+숫자, 설정 move_window = on) ─────────────
+// 다른 앱 창의 데스크탑을 바꾸는 비공개 함수들은 macOS 가 막아 둠 (시험: 세 가지 다 안 옮겨짐).
+// → 창 제목 줄을 마우스로 잡은 채(만든 신호) 데스크탑을 넘기면 macOS 가 창을 같이 데려감. 끝나면 커서를 원래 자리로 돌림.
+// 잡았는지는 창이 따라올 때까지 조금씩(최대 16px) 끌어서 확인하고, 안 따라오면 데스크탑도 안 넘김 (창만 두고 가지 않게).
+// 2px 만 끌었을 때는 안 잡혔음. Tangram(0.4.6~)은 MOVE_TAG 신호를 무시해서 배치한 창 크기를 되돌리지 않음
+static void (*gAppJumped)(int pid);
+static void move_mouse(CGEventType type, CGPoint p) {
+    CGEventRef e = CGEventCreateMouseEvent(NULL, type, p, kCGMouseButtonLeft);
+    if (!e) return;
+    CGEventSetFlags(e, 0);                                    // 누르고 있는 Ctrl(오른쪽 클릭이 됨)·Shift 를 지움
+    CGEventSetIntegerValueField(e, kCGMouseEventClickState, 1);   // 연달아 보내도 제목 줄 두 번 누르기(확대)가 안 되게
+    CGEventSetIntegerValueField(e, kCGEventSourceUserData, MOVE_TAG);
+    CGEventPost(kCGHIDEventTap, e); CFRelease(e);
+}
+static bool ax_rect(AXUIElementRef el, CGRect *r) {
+    CFTypeRef pv = NULL, sv = NULL;
+    bool ok = AXUIElementCopyAttributeValue(el, kAXPositionAttribute, &pv) == kAXErrorSuccess && pv
+           && AXUIElementCopyAttributeValue(el, kAXSizeAttribute, &sv) == kAXErrorSuccess && sv
+           && AXValueGetValue(pv, kAXValueTypeCGPoint, &r->origin) && AXValueGetValue(sv, kAXValueTypeCGSize, &r->size);
+    if (pv) CFRelease(pv);
+    if (sv) CFRelease(sv);
+    return ok;
+}
+static bool ax_child_rect(AXUIElementRef win, CFStringRef attr, CGRect *r) {
+    CFTypeRef b = NULL;
+    bool ok = AXUIElementCopyAttributeValue(win, attr, &b) == kAXErrorSuccess && b && ax_rect(b, r);
+    if (b) CFRelease(b);
+    return ok;
+}
+// p 가 눌러도 되는 빈 제목 줄인지: 맨 위가 그 창이고, 버튼·탭·입력칸·웹 내용이 아님
+static bool grab_ok(AXUIElementRef app, CGWindowID wid, CGPoint p) {
+    CGRect b;
+    if (window_at(p, &b) != wid) return false;
+    AXUIElementRef el = NULL; CFTypeRef role = NULL; bool ok = true;
+    if (AXUIElementCopyElementAtPosition(app, p.x, p.y, &el) != kAXErrorSuccess || !el) return false;
+    if (AXUIElementCopyAttributeValue(el, kAXRoleAttribute, &role) == kAXErrorSuccess && role) {
+        CFStringRef allow[] = { CFSTR("AXWindow"), CFSTR("AXGroup"), CFSTR("AXToolbar"), CFSTR("AXStaticText"), CFSTR("AXTabGroup"), CFSTR("AXSplitGroup"), CFSTR("AXUnknown") };
+        ok = false;
+        for (int i = 0; i < 7 && !ok; i++) ok = CFEqual(role, allow[i]);
+        CFRelease(role);
+    }
+    CFRelease(el);
+    return ok;
+}
+// 잡을 자리 후보 (좋은 것부터). 창 버튼 오른쪽 → 왼쪽 → 제목 줄 가운데들
+static int grab_points(AXUIElementRef app, AXUIElementRef win, CGWindowID wid, CGRect w, CGPoint *out) {
+    CGRect cb, zb; CGPoint c[8]; int n = 0, k = 0;
+    bool hc = ax_child_rect(win, kAXCloseButtonAttribute, &cb), hz = ax_child_rect(win, kAXZoomButtonAttribute, &zb);
+    double y = hc ? CGRectGetMidY(cb) : w.origin.y + 12;
+    // 높이는 닫기 버튼 것을 씀 (iTerm 은 확대 버튼 높이를 창 밖으로 알려 줌). iTerm 은 버튼과 탭 사이가 8px 뿐이라 4px 도 봄
+    if (hz) for (int d = 8; d >= 4; d -= 4) c[n++] = CGPointMake(CGRectGetMaxX(zb) + d, hc ? y : CGRectGetMidY(zb));
+    if (hc && cb.origin.x - w.origin.x >= 12) c[n++] = CGPointMake(cb.origin.x - 5, y);
+    c[n++] = CGPointMake(CGRectGetMaxX(w) - 12, y);           // 탭 줄 오른쪽 끝 빈 곳 (iTerm)
+    c[n++] = CGPointMake(CGRectGetMidX(w), y);
+    c[n++] = CGPointMake(w.origin.x + w.size.width * 0.3, y);
+    c[n++] = CGPointMake(w.origin.x + w.size.width * 0.8, y);
+    for (int i = 0; i < n; i++) if (grab_ok(app, wid, c[i])) out[k++] = c[i];
+    return k;
+}
+// 창을 잡고 있는 동안 한 칸 넘기기. 이때는 Dock 이 우리 스와이프 신호를 버림 (로그: 5번 보내 5번 다 안 먹음)
+// → macOS 의 '왼쪽/오른쪽 스페이스' 단축키(79/81, 보통 Ctrl+←/→)를 대신 누름. macOS 속도로 넘어감.
+extern CGError CGSGetSymbolicHotKeyValue(int key, uint16_t *ch, uint16_t *kc, uint32_t *mods);
+extern bool CGSIsSymbolicHotKeyEnabled(int key);
+#define MOVE_HOP_S 0.8
+static bool press_key(int id) {
+    uint16_t ch = 0, kc = 0; uint32_t mods = 0;
+    if (!CGSIsSymbolicHotKeyEnabled(id) || CGSGetSymbolicHotKeyValue(id, &ch, &kc, &mods) != kCGErrorSuccess || kc == 0xffff) {
+        LOG("창 보내기: macOS 의 스페이스 이동 단축키가 꺼져 있어서 못 함\n"); return false;
+    }
+    gLastOwnSwitch = now_s();
+    for (int down = 1; down >= 0; down--) {
+        CGEventRef e = CGEventCreateKeyboardEvent(NULL, kc, down);
+        if (!e) return false;
+        CGEventSetFlags(e, (CGEventFlags)mods);               // 누르고 있는 Shift 는 뺌
+        CGEventSetIntegerValueField(e, kCGEventSourceUserData, MOVE_TAG);   // 우리 탭은 그대로 통과시킴
+        CGEventPost(kCGHIDEventTap, e); CFRelease(e);
+        usleep(8000);
+    }
+    return true;
+}
+// at → dest. Dock 은 단축키로 넘길 때 한 번에 0.25초를 쓰고(코드에 박혀 있음), 넘기는 중에 온 키와 스와이프는 버림.
+// desktop(데스크탑 번호)의 '데스크탑 N 으로 전환' 단축키(118~)가 켜져 있으면 여러 칸도 한 번에, 아니면 한 칸씩.
+static bool move_hops(CFIndex at, CFIndex dest, int desktop) {
+    double t0 = now_s(); CFIndex from = at; bool direct = false;
+    if (labs((long)(dest - at)) > 1 && desktop >= 1 && desktop <= 10 && CGSIsSymbolicHotKeyEnabled(117 + desktop)) direct = true;
+    while (at != dest) {
+        if (!press_key(direct ? 117 + desktop : dest > at ? 81 : 79)) break;
+        double t = now_s(); CFIndex now = at;
+        while ((now = real_idx()) == at && now_s() - t < MOVE_HOP_S) usleep(4000);
+        if (now < 0) break;
+        if (now == at) { if (direct) { direct = false; continue; } break; }   // 번호 단축키가 안 먹으면 한 칸씩
+        at = now;
+        if (at != dest) usleep(40000);                        // 애니메이션 끝자락에 누르면 버려짐
+    }
+    gLastOwnSwitch = now_s();
+    if (gDebug) LOG("  칸 %ld → %ld%s: %s (%.0fms)\n", (long)from, (long)dest, direct ? " 한 번에" : "", at == dest ? "넘어감" : "안 넘어감", (now_s() - t0) * 1000);
+    return at == dest;
+}
+// 설정한 슬라이드 속도(우리 스와이프)로는 못 함: 스와이프를 시작해 두면 창이 안 끌리고(마우스를 먼저 눌러도 같음),
+// 창을 끄는 중엔 Dock 이 스와이프를 버림 → macOS 단축키로만 넘김
+static bool window_here(CGWindowID wid) {
+    int cid = CGSMainConnectionID();
+    CFArrayRef sp = spaces_of(cid, &wid, 1); bool ok = has_space(sp, CGSGetActiveSpace(cid)); if (sp) CFRelease(sp);
+    return ok;
+}
+#define GRAB_WAIT 0.8      // 창이 따라오길 기다리는 시간
+static CGWindowID click_target(CGPoint p) {                      // 그 자리를 누르면 받을 창 (기록용, 0 = 모름)
+    static int (*f)(int, int, int, int, CGPoint *, CGPoint *, uint32_t *, int *); static dispatch_once_t once;
+    dispatch_once(&once, ^{ *(void **)&f = dlsym(RTLD_DEFAULT, "SLSFindWindowAndOwner"); });
+    CGPoint o; uint32_t w = 0; int c = 0;
+    return f && f(CGSMainConnectionID(), 0, 1, 0, &p, &o, &w, &c) == 0 ? w : 0;
+}
+// p 를 눌러 창이 따라올 때까지 끎
+static bool grab(CGWindowID wid, CGRect w, CGPoint p) {
+    int seen = gMoveSeen, px = 0, step = 0; CGRect q = w; bool held = false; CGWindowID hit = click_target(p);
+    move_mouse(kCGEventMouseMoved, p); usleep(6000);
+    move_mouse(kCGEventLeftMouseDown, p); usleep(12000);
+    double t0 = now_s();
+    // 창을 옮기는 건 앱(iTerm 등)이 직접 해서 늦게 따라올 수 있음 → 거리는 16px 로 묶고 GRAB_WAIT 초까지 계속 끌어 봄
+    while (!held && now_s() - t0 < GRAB_WAIT) {
+        step++; px = step <= 4 ? step * 4 : (step & 1 ? 14 : 16);
+        move_mouse(kCGEventLeftMouseDragged, CGPointMake(p.x, p.y + px));
+        for (int k = 0; k < 2 && !held; k++) {
+            usleep(4000); held = window_bounds(wid, &q) && fabs(q.origin.y - w.origin.y) >= 1 && fabs(q.size.height - w.size.height) < 1;
+        }
+    }
+    if (gDebug || !held) LOG("  잡기: 자리 %.0f,%.0f, %dpx %.0fms → %s (창 %+.0f,%+.0f 크기 %+.0f, 신호 %s, 그 자리 창 %u / 보낼 창 %u)\n", p.x - w.origin.x, p.y - w.origin.y, px, (now_s() - t0) * 1000,
+                    held ? "잡힘" : "안 잡힘", q.origin.x - w.origin.x, q.origin.y - w.origin.y, q.size.height - w.size.height, gMoveSeen > seen ? "들어감" : "안 들어감", hit, wid);
+    return held;
+}
+static void let_go(CGPoint p) {                               // 끈 만큼 되돌리고 놓음
+    move_mouse(kCGEventLeftMouseDragged, p); usleep(8000);
+    move_mouse(kCGEventLeftMouseUp, p); usleep(8000);
+}
+// 넘어간 뒤 창도 새 데스크탑에 올라올 때까지 (너무 일찍 놓으면 창이 뒤에 남을 수 있음)
+static void settle(CGWindowID wid, int minMs, int maxMs) {
+    double t = now_s(); usleep(minMs * 1000);
+    while (!window_here(wid) && (now_s() - t) * 1000 < maxMs) usleep(5000);
+    if (gDebug) LOG("  놓기 전 기다림 %.0fms\n", (now_s() - t) * 1000);
+}
+// dir: -1 왼쪽, 1 오른쪽, 0 이면 desktop 번으로. gQueue 에서 부름
+static void move_window(int dir, int desktop, double pressed) {
+    if (now_s() - pressed > 1.0) { LOG("창 보내기: 늦게 차례가 와서 버림\n"); return; }
+    if (overlay_state() != 0 || CGEventSourceButtonState(kCGEventSourceStateHIDSystemState, kCGMouseButtonLeft)) return;
+    CFIndex idx, n, desk[16]; int nd, cur = 0;
+    if (!space_real(&idx, &n, desk, &nd)) return;
+    for (int i = 0; i < nd; i++) if (desk[i] == idx) cur = i + 1;
+    int to = dir ? cur + dir : desktop;
+    if (!cur || to < 1 || to > nd || to == cur) { if (gDebug) LOG("창 보내기: %d번 → %d번 갈 수 없음\n", cur, to); return; }
+    // 지금 쓰는 창
+    AXUIElementRef sys = AXUIElementCreateSystemWide(), app = NULL, win = NULL;
+    AXUIElementSetMessagingTimeout(sys, 0.3f);
+    CGWindowID wid = 0; CGRect w; pid_t pid = 0; CGPoint pts[8]; int np = 0; CFTypeRef full = NULL;
+    AXUIElementCopyAttributeValue(sys, kAXFocusedApplicationAttribute, (CFTypeRef *)&app);
+    if (app) { AXUIElementSetMessagingTimeout(app, 0.3f); AXUIElementGetPid(app, &pid); AXUIElementCopyAttributeValue(app, kAXFocusedWindowAttribute, (CFTypeRef *)&win); }
+    if (win) AXUIElementCopyAttributeValue(win, CFSTR("AXFullScreen"), &full);
+    bool isFull = full && CFGetTypeID(full) == CFBooleanGetTypeID() && CFBooleanGetValue(full);
+    if (full) CFRelease(full);
+    if (win && !isFull && _AXUIElementGetWindow(win, &wid) == kAXErrorSuccess && wid && window_bounds(wid, &w)) np = grab_points(app, win, wid, w, pts);
+    if (!np) { LOG("창 보내기: pid %d 창 %u 잡을 자리를 못 찾음%s → 안 함\n", (int)pid, wid, isFull ? " (전체 화면)" : ""); goto out; }
+    {
+        CGEventRef ce = CGEventCreate(NULL); CGPoint back = ce ? CGEventGetLocation(ce) : pts[0]; if (ce) CFRelease(ce);
+        ++gGen; gNavTarget = -1; gPredTime = 0;               // 돌던 다른 이동은 그만
+        if (gAppJumped) gAppJumped((int)pid);                 // 넘어가면 이 앱을 다시 앞으로
+        bool held = false; CGPoint p = pts[0];
+        for (int i = 0; i < np && i < 4 && !held; i++) {
+            p = pts[i]; held = grab(wid, w, p);
+            if (!held) { let_go(p); usleep(15000); }
+        }
+        if (!held) { LOG("창 보내기: pid %d 창이 안 잡힘 → 데스크탑도 안 넘김\n", (int)pid); CGWarpMouseCursorPosition(back); goto out; }
+        if (move_hops(idx, desk[to - 1], to)) settle(wid, 15, 120);   // 전체 화면 칸도 한 칸으로 셈
+        let_go(p);
+        CGWarpMouseCursorPosition(back); CGAssociateMouseAndMouseCursorPosition(true);
+        AXUIElementPerformAction(win, kAXRaiseAction);
+        CFArrayRef sp = spaces_of(CGSMainConnectionID(), &wid, 1);
+        bool there = has_space(sp, CGSGetActiveSpace(CGSMainConnectionID())) && real_idx() == desk[to - 1];
+        if (sp) CFRelease(sp);
+        LOG("창 보내기: pid %d 창 %u, %d번 → %d번 %s (누르고 %.0fms)\n", (int)pid, wid, cur, to, there ? "OK" : "실패", (now_s() - pressed) * 1000);
+    }
+out:
+    if (win) CFRelease(win);
+    if (app) CFRelease(app);
+    CFRelease(sys);
+}
+static bool move_wanted(int64_t kc) {
+    if (!conf_cached().move_window) return false;
+    if (kc != 123 && kc != 124) return true;
+    uint32_t n = 0;                                           // ←/→ 는 Tangram 의 '다른 모니터로' 와 같은 키 → 모니터가 하나일 때만 씀
+    return CGGetActiveDisplayList(0, NULL, &n) == kCGErrorSuccess && n == 1;
 }
 
 static _Atomic int gMcPending = 0;                            // 작업 줄에 쌓여 있는 Ctrl+↑/↓ 수
@@ -1505,6 +1713,7 @@ static CGEventRef tap_cb_inner(CGEventTapProxy proxy, CGEventType type, CGEventR
         CGEventTapEnable(gTap, true); return e;
     }
     if (type != kCGEventKeyDown && type != kCGEventKeyUp) return trackpad(e);
+    if (CGEventGetIntegerValueField(e, kCGEventSourceUserData) == MOVE_TAG) return e;   // 창 보내기가 누른 macOS 단축키
     int64_t kc = CGEventGetIntegerValueField(e, kCGKeyboardEventKeycode);
     if (kc == 48 && type == kCGEventKeyDown && (CGEventGetFlags(e) & kCGEventFlagMaskCommand)) gCmdTabAt = now_s();
     int desktop = desktop_of(kc);
@@ -1534,6 +1743,15 @@ static CGEventRef tap_cb_inner(CGEventTapProxy proxy, CGEventType type, CGEventR
     }
     if (kc != 123 && kc != 124 && !desktop && !vkey) return e;   // ← → ↑ ↓ 숫자 말고는 그냥 통과
     CGEventFlags f = CGEventGetFlags(e);
+    // Ctrl+Shift+←/→, Ctrl+Shift+숫자: 지금 창을 그 데스크탑으로
+    if (!vkey && (f & kCGEventFlagMaskControl) && (f & kCGEventFlagMaskShift) && !(f & (kCGEventFlagMaskCommand | kCGEventFlagMaskAlternate))
+        && conf_cached().enabled && move_wanted(kc)) {
+        if (type == kCGEventKeyDown && !CGEventGetIntegerValueField(e, kCGKeyboardEventAutorepeat)) {
+            int dir = kc == 123 ? -1 : kc == 124 ? 1 : 0; double t = now_s();
+            dispatch_async(gQueue, ^{ move_window(dir, desktop, t); });
+        }
+        return NULL;
+    }
     const CGEventFlags others = kCGEventFlagMaskCommand | kCGEventFlagMaskShift | kCGEventFlagMaskAlternate;
     if (!(f & kCGEventFlagMaskControl) || (f & others)) return e;   // Ctrl 만 눌렸을 때만
     Conf rc = read_conf();
@@ -1576,8 +1794,17 @@ static bool sys_switch_off(void) {
     Boolean on = CFPreferencesGetAppBooleanValue(CFSTR("AppleSpacesSwitchOnActivate"), kCFPreferencesAnyApplication, &valid);
     return valid && !on;
 }
+// 창이 실제로 떠 있는지 (다른 데스크탑에 있어도 떠 있으면 true). 앱이 닫고도 숨겨 둔 창, 가린 창은 false.
+// Google Drive 같은 메뉴 막대 앱이 숨겨 둔 창도 데스크탑 번호가 있어서, 알림을 누르면 거기로 넘겨 버렸음. 함수가 없으면 true (예전처럼)
+static bool window_shown(int cid, CGWindowID wid) {
+    static int (*fn)(int, uint32_t, uint8_t *); static dispatch_once_t once;
+    dispatch_once(&once, ^{ fn = (int (*)(int, uint32_t, uint8_t *))dlsym(RTLD_DEFAULT, "SLSWindowIsOrderedIn"); });
+    uint8_t in = 1;
+    return !fn || fn(cid, wid, &in) != 0 || in;
+}
+// shownOnly = true 면 실제로 떠 있는 창만.
 // pid 의 일반 창(층 0, 보이는 크기)을 앞에 있는 것부터 wids 에 담음. 다른 데스크탑 창도 보려고 kCGWindowListOptionAll
-static int app_windows(int pid, CGWindowID *wids, int max) {
+static int app_windows(int pid, CGWindowID *wids, int max, bool shownOnly) {
     CFArrayRef list = CGWindowListCopyWindowInfo(kCGWindowListOptionAll | kCGWindowListExcludeDesktopElements, kCGNullWindowID);
     if (!list) return 0;
     int n = 0;
@@ -1592,6 +1819,7 @@ static int app_windows(int pid, CGWindowID *wids, int max) {
         CGRect r; CFDictionaryRef bd = CFDictionaryGetValue(w, kCGWindowBounds);
         if (!bd || !CGRectMakeWithDictionaryRepresentation(bd, &r) || r.size.width < APP_MIN_W || r.size.height < APP_MIN_H) continue;
         if (!num_int(w, kCGWindowNumber, &wid)) continue;
+        if (shownOnly && !window_shown(CGSMainConnectionID(), (CGWindowID)wid)) continue;
         wids[n++] = (CGWindowID)wid;
     }
     CFRelease(list);
@@ -1621,9 +1849,13 @@ static bool has_space(CFArrayRef spaces, uint64_t sid) {
 enum { APP_NONE, APP_JUMP, APP_HANDOFF };
 // APP_JUMP: *arg 에 jump_step 에 줄 값 (일반 데스크탑이면 번호, 전체 화면 칸이면 -칸위치)
 // APP_HANDOFF: 창은 다른 데스크탑에만 있는데 우리가 못 감 (다른 모니터, 칸을 모름) → macOS 에 넘김
-static int app_target(int pid, int *arg) {
+// picked: Dock·Cmd+Tab 으로 직접 고름
+static int app_target(int pid, bool picked, int *arg) {
     CGWindowID wids[APP_MAX_WIN];
-    int n = app_windows(pid, wids, APP_MAX_WIN);
+    int n = app_windows(pid, wids, APP_MAX_WIN, true);
+    // 떠 있는 창이 없음: 직접 고른 앱이면 가려 둔 창(Cmd+H)도 봄. 아니면 가린 게 풀리는 중일 수 있어서 잠깐 뒤 한 번만 더 봄
+    if (n == 0 && picked) n = app_windows(pid, wids, APP_MAX_WIN, false);
+    else if (n == 0 && app_windows(pid, wids, APP_MAX_WIN, false) > 0) { usleep(150000); n = app_windows(pid, wids, APP_MAX_WIN, true); }
     if (n == 0) return APP_NONE;                              // 창이 없음 → 갈 곳 없음 (macOS 도 안 넘김)
     int cid = CGSMainConnectionID(); uint64_t cur = CGSGetActiveSpace(cid);
     CFArrayRef displays = CGSCopyManagedDisplaySpaces(cid);
@@ -1743,7 +1975,7 @@ static void app_activated(int pid, double t) {
     }
     if (!click && !app_gone_near(t)) usleep(60000);
     if (app_gone_near(t) && gAppGoneAt >= click) { LOG("앱 켜짐 pid %d: 앞 앱을 가리거나 꺼서 macOS 가 켠 앱 → 무시\n", pid); return; }
-    int desktop = 0, kind = app_target(pid, &desktop);
+    int desktop = 0, kind = app_target(pid, click || cmdTab, &desktop);
     if (kind == APP_NONE) SKIP("지금 데스크탑에 창이 있거나 갈 곳 없음 → 그대로\n");
     #undef SKIP
     if (kind == APP_HANDOFF) {
