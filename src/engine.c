@@ -811,12 +811,49 @@ static int mc_collapsed_slot(CGPoint p, int n) {
     return slot;
 }
 
+static _Atomic double gMcDockAt = -100;                    // Mission Control 이 열린 채로 Dock 을 누른 때
+static pid_t dock_pid(void) {
+    static pid_t pid = 0; char name[64] = "";
+    if (pid && proc_name(pid, name, sizeof name) > 0 && strcmp(name, "Dock") == 0) return pid;
+    pid = 0;
+    CFArrayRef wl = CGWindowListCopyWindowInfo(kCGWindowListOptionAll, kCGNullWindowID);
+    for (CFIndex i = 0; wl && i < CFArrayGetCount(wl) && !pid; i++) {
+        CFNumberRef pn = CFDictionaryGetValue(CFArrayGetValueAtIndex(wl, i), kCGWindowOwnerPID); int q = 0;
+        if (pn && CFNumberGetValue(pn, kCFNumberIntType, &q) && proc_name(q, name, sizeof name) > 0 && strcmp(name, "Dock") == 0) pid = q;
+    }
+    if (wl) CFRelease(wl);
+    return pid;
+}
+// 누른 자리가 Dock 위인지. 자동 가리기로 숨은 Dock 은 자리가 화면 밖이라 안 걸림
+static bool on_dock(CGPoint p) {
+    pid_t pid = dock_pid(); if (!pid) return false;
+    AXUIElementRef app = AXUIElementCreateApplication(pid); AXUIElementSetMessagingTimeout(app, 0.1f);
+    CFTypeRef kids = NULL; bool yes = false;
+    if (AXUIElementCopyAttributeValue(app, kAXChildrenAttribute, &kids) == kAXErrorSuccess && kids) {
+        for (CFIndex i = 0; i < CFArrayGetCount(kids) && !yes; i++) {
+            AXUIElementRef k = (AXUIElementRef)CFArrayGetValueAtIndex(kids, i);
+            CFStringRef role = ax_str(k, kAXRoleAttribute);
+            yes = role && CFEqual(role, kAXListRole) && CGRectContainsPoint(ax_frame(k), p);
+            if (role) CFRelease(role);
+        }
+        CFRelease(kids);
+    }
+    CFRelease(app);
+    return yes;
+}
+
 // 누른 곳이 무엇인지.
 static AXUIElementRef gClassifyBtn = NULL;                  // 창으로 본 경우 그 버튼 (WindowManager 의 손쉬운 사용 요소)
 static CFStringRef gClassifyId = NULL;                      // 그 버튼의 id (번들ID.space.N)
 // macOS 27: Mission Control 은 WindowManager 가 그림. 위쪽 데스크탑 줄을 펼치면 칸마다 층 15 창(미리보기)이 생김 → 창 목록으로 칸을 셈.
 // 창(미리보기 창)은 화면 전체 크기 층 19 창 안에 그려져서 창 목록으로는 모름 → 손쉬운 사용 정보로 제목을 봄 (모르면 macOS 에 넘김).
 static int mc_classify(CGPoint p, int *slot, CFStringRef *title) {
+    // Dock 은 Mission Control 위에 떠 있음 → 먼저 봄. (전에는 빈 곳으로 보고 닫기만 해서 앱이 안 켜졌음)
+    if (on_dock(p)) {
+        gMcDockAt = now_s();
+        if (gDebug) LOG("MC 누름 %.0f,%.0f: Dock → macOS 에 넘김\n", p.x, p.y);
+        return MCC_PASS;
+    }
     CFArrayRef list = CGWindowListCopyWindowInfo(kCGWindowListOptionOnScreenOnly, kCGNullWindowID);
     if (!list) return MCC_PASS;
     CGRect thumbs[32]; int nt = 0; CGRect bars[8]; int nb = 0; CGRect bar = CGRectNull; int hitThumb = -1;
@@ -1497,9 +1534,11 @@ static bool ax_child_rect(AXUIElementRef win, CFStringRef attr, CGRect *r) {
     return ok;
 }
 // p 가 눌러도 되는 빈 제목 줄인지: 맨 위가 그 창이고, 버튼·탭·입력칸·웹 내용이 아님
+static CGWindowID click_target(CGPoint p);
 static bool grab_ok(AXUIElementRef app, CGWindowID wid, CGPoint p) {
     CGRect b;
     if (window_at(p, &b) != wid) return false;
+    CGWindowID hit = click_target(p); if (hit && hit != wid) return false;   // 눌러도 다른 창이 받는 자리
     AXUIElementRef el = NULL; CFTypeRef role = NULL; bool ok = true;
     if (AXUIElementCopyElementAtPosition(app, p.x, p.y, &el) != kAXErrorSuccess || !el) return false;
     if (AXUIElementCopyAttributeValue(el, kAXRoleAttribute, &role) == kAXErrorSuccess && role) {
@@ -1572,7 +1611,21 @@ static bool window_here(CGWindowID wid) {
     CFArrayRef sp = spaces_of(cid, &wid, 1); bool ok = has_space(sp, CGSGetActiveSpace(cid)); if (sp) CFRelease(sp);
     return ok;
 }
-#define GRAB_WAIT 0.8      // 창이 따라오길 기다리는 시간
+#define GRAB_WAIT 0.3      // 창이 따라오길 기다리는 시간 (기록: 잡힐 땐 늘 0.08초 안, 안 잡힐 땐 0.8초를 기다려도 안 잡힘)
+#define GRAB_TRIES 5       // 안 잡히면 놓았다가 다시 (기록: 바로 다시 잡으면 되기도 함)
+// 창을 잡고 있는 동안 진짜 마우스·트랙패드 움직임을 막음 (조금만 움직여도 가짜 끌기가 깨질 수 있음). 이때만 켬
+static CFMachPortRef gHoldTap; static _Atomic int gRealMouse = 0;
+static CGEventRef hold_cb(CGEventTapProxy proxy, CGEventType type, CGEventRef e, void *u) {
+    if (type == kCGEventTapDisabledByTimeout || type == kCGEventTapDisabledByUserInput) return e;
+    if (CGEventGetIntegerValueField(e, kCGEventSourceUserData) == MOVE_TAG) return e;
+    gRealMouse++;
+    return NULL;
+}
+static void hold_mouse(bool on) {
+    if (on) gRealMouse = 0;
+    if (gHoldTap) CGEventTapEnable(gHoldTap, on);
+    if (!on) CGAssociateMouseAndMouseCursorPosition(true);    // 커서를 옮긴 뒤 마우스가 잠깐 멈추지 않게
+}
 static CGWindowID click_target(CGPoint p) {                      // 그 자리를 누르면 받을 창 (기록용, 0 = 모름)
     static int (*f)(int, int, int, int, CGPoint *, CGPoint *, uint32_t *, int *); static dispatch_once_t once;
     dispatch_once(&once, ^{ *(void **)&f = dlsym(RTLD_DEFAULT, "SLSFindWindowAndOwner"); });
@@ -1593,8 +1646,8 @@ static bool grab(CGWindowID wid, CGRect w, CGPoint p) {
             usleep(4000); held = window_bounds(wid, &q) && fabs(q.origin.y - w.origin.y) >= 1 && fabs(q.size.height - w.size.height) < 1;
         }
     }
-    if (gDebug || !held) LOG("  잡기: 자리 %.0f,%.0f, %dpx %.0fms → %s (창 %+.0f,%+.0f 크기 %+.0f, 신호 %s, 그 자리 창 %u / 보낼 창 %u)\n", p.x - w.origin.x, p.y - w.origin.y, px, (now_s() - t0) * 1000,
-                    held ? "잡힘" : "안 잡힘", q.origin.x - w.origin.x, q.origin.y - w.origin.y, q.size.height - w.size.height, gMoveSeen > seen ? "들어감" : "안 들어감", hit, wid);
+    if (gDebug || !held) LOG("  잡기: 자리 %.0f,%.0f, %dpx %.0fms → %s (창 %+.0f,%+.0f 크기 %+.0f, 신호 %s, 그 자리 창 %u / 보낼 창 %u, 진짜 마우스 %d번)\n", p.x - w.origin.x, p.y - w.origin.y, px, (now_s() - t0) * 1000,
+                    held ? "잡힘" : "안 잡힘", q.origin.x - w.origin.x, q.origin.y - w.origin.y, q.size.height - w.size.height, gMoveSeen > seen ? "들어감" : "안 들어감", hit, wid, (int)gRealMouse);
     return held;
 }
 static void let_go(CGPoint p) {                               // 끈 만큼 되돌리고 놓음
@@ -1632,14 +1685,15 @@ static void move_window(int dir, int desktop, double pressed) {
         ++gGen; gNavTarget = -1; gPredTime = 0;               // 돌던 다른 이동은 그만
         if (gAppJumped) gAppJumped((int)pid);                 // 넘어가면 이 앱을 다시 앞으로
         bool held = false; CGPoint p = pts[0];
-        for (int i = 0; i < np && i < 4 && !held; i++) {
-            p = pts[i]; held = grab(wid, w, p);
+        hold_mouse(true);
+        for (int i = 0; i < GRAB_TRIES && !held; i++) {
+            p = pts[i % (np < 4 ? np : 4)]; held = grab(wid, w, p);
             if (!held) { let_go(p); usleep(15000); }
         }
-        if (!held) { LOG("창 보내기: pid %d 창이 안 잡힘 → 데스크탑도 안 넘김\n", (int)pid); CGWarpMouseCursorPosition(back); goto out; }
+        if (!held) { LOG("창 보내기: pid %d 창이 안 잡힘 → 데스크탑도 안 넘김\n", (int)pid); CGWarpMouseCursorPosition(back); hold_mouse(false); goto out; }
         if (move_hops(idx, desk[to - 1], to)) settle(wid, 15, 120);   // 전체 화면 칸도 한 칸으로 셈
         let_go(p);
-        CGWarpMouseCursorPosition(back); CGAssociateMouseAndMouseCursorPosition(true);
+        CGWarpMouseCursorPosition(back); hold_mouse(false);
         AXUIElementPerformAction(win, kAXRaiseAction);
         CFArrayRef sp = spaces_of(CGSMainConnectionID(), &wid, 1);
         bool there = has_space(sp, CGSGetActiveSpace(CGSMainConnectionID())) && real_idx() == desk[to - 1];
@@ -1959,13 +2013,22 @@ static void app_activated(int pid, double t) {
     if (t < gLastOwnSwitch + APP_IGNORE_S || t < gBusyUntil + APP_IGNORE_S) SKIP("우리가 막 넘긴 직후라 무시\n");
     if (t < gLastSpaceChange + APP_IGNORE_S) SKIP("데스크탑이 %.0fms 전에 이미 바뀜 → 무시\n", (t - gLastSpaceChange) * 1000);
     if (!sys_switch_off()) SKIP("시스템 설정이 아직 켜져 있어서 안 함\n");
+    // Mission Control 에서 Dock 을 눌러 켜진 앱: macOS 가 Mission Control 을 닫을 때까지 기다렸다가 평소처럼 넘김
+    double click = 0; bool mcDock = false;
+    if (t - gMcDockAt < 1.5) { click = dock_click_before(t); mcDock = click > 0; }
+    if (mcDock) {
+        double w = now_s();
+        mc_mark(0);                                           // 지금 닫히기 시작함 → 넘김 신호는 Dock 이 받을 때까지 기다렸다 보내게
+        while (overlay_state() != 0 && now_s() - w < 1.5) usleep(10000);
+        if (gDebug) LOG("앱 켜짐 pid %d: Mission Control 에서 Dock 을 누름, 닫히길 %.0fms 기다림\n", pid, (now_s() - w) * 1000);
+    }
     if (overlay_state() != 0) SKIP("Mission Control 이 열려 있음 → macOS 에 맡김\n");
     // Mission Control 을 닫으면 macOS 가 앱 하나를 다시 켜는데, 그걸 '앱을 눌렀다'로 보고 다른 데스크탑으로 넘겨 버렸음
     // (로그: Ctrl+↑ 로 닫은 36ms 뒤 '앱 눌러 이동 → 2번', 끝 데스크탑으로 가기도 함) → 열고 닫은 직후 0.8초는 무시
-    if (t < gMcMovedAt + 0.8) { LOG("앱 켜짐 pid %d: Mission Control 을 %.0fms 전에 열거나 닫아서 무시\n", pid, (t - gMcMovedAt) * 1000); return; }
+    if (!mcDock && t < gMcMovedAt + 0.8) { LOG("앱 켜짐 pid %d: Mission Control 을 %.0fms 전에 열거나 닫아서 무시\n", pid, (t - gMcMovedAt) * 1000); return; }
     // 가리기·끄기 알림이 켜짐 알림보다 조금 늦게 올 때가 있어서 잠깐 기다렸다 봄
     // Dock 아이콘을 눌러서 켜진 앱은 이유가 분명하니 안 기다림 (누른 뒤에 가리거나 끈 경우만 무시)
-    double click = dock_click_before(t);
+    if (!mcDock) click = dock_click_before(t);
     // 떠 있는 창이 여기 보이는 앱은 Dock·Cmd+Tab 으로 직접 고른 때만 넘김.
     // (PIP 를 눌렀거나, 알림이 닫히며 macOS 가 '여기 창이 있는 앱'으로 보고 켠 것일 수 있음)
     if (!click && !cmdTab && has_floating(pid)) {
@@ -2072,6 +2135,13 @@ bool engine_try_start(void) {
         CFRunLoopAddSource(CFRunLoopGetMain(), src, kCFRunLoopCommonModes); CFRelease(src);
         CGEventTapEnable(gMouseTap, true);
     } else LOG("마우스 탭을 못 만듦 — 창 끌기 빠른 전환은 꺼짐\n");
+    // 창 보내기 동안만 켜는 탭 (hold_cb 설명)
+    gHoldTap = CGEventTapCreate(kCGHIDEventTap, kCGHeadInsertEventTap, kCGEventTapOptionDefault, mm | CGEventMaskBit(kCGEventMouseMoved), hold_cb, NULL);
+    if (gHoldTap) {
+        CFRunLoopSourceRef src = CFMachPortCreateRunLoopSource(NULL, gHoldTap, 0);
+        CFRunLoopAddSource(CFRunLoopGetMain(), src, kCFRunLoopCommonModes); CFRelease(src);
+        CGEventTapEnable(gHoldTap, false);
+    } else LOG("창 보내기용 마우스 탭을 못 만듦\n");
     // Mission Control 에서 누른 곳 빠르게: 클릭을 막아야 해서 따로 (평소엔 첫 줄에서 바로 통과)
     gClickTap = CGEventTapCreate(kCGSessionEventTap, kCGHeadInsertEventTap, kCGEventTapOptionDefault, mm, click_cb, NULL);
     if (gClickTap) {
