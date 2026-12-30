@@ -1903,8 +1903,8 @@ static bool has_space(CFArrayRef spaces, uint64_t sid) {
 enum { APP_NONE, APP_JUMP, APP_HANDOFF };
 // APP_JUMP: *arg 에 jump_step 에 줄 값 (일반 데스크탑이면 번호, 전체 화면 칸이면 -칸위치)
 // APP_HANDOFF: 창은 다른 데스크탑에만 있는데 우리가 못 감 (다른 모니터, 칸을 모름) → macOS 에 넘김
-// picked: Dock·Cmd+Tab 으로 직접 고름
-static int app_target(int pid, bool picked, int *arg) {
+// picked: Dock·Cmd+Tab 으로 직접 고름. space 가 있으면 갈 데스크탑의 ID 를 담음
+static int app_target(int pid, bool picked, int *arg, uint64_t *space) {
     CGWindowID wids[APP_MAX_WIN];
     int n = app_windows(pid, wids, APP_MAX_WIN, true);
     // 떠 있는 창이 없음: 직접 고른 앱이면 가려 둔 창(Cmd+H)도 봄. 아니면 가린 게 풀리는 중일 수 있어서 잠깐 뒤 한 번만 더 봄
@@ -1955,6 +1955,7 @@ static int app_target(int pid, bool picked, int *arg) {
         break;                                                // 못 찾음 = 다른 모니터 → HANDOFF
     }
     CFRelease(displays);
+    if (space && r == APP_JUMP) *space = target;
     return r;
 }
 static _Atomic double gLastActivate = 0; static _Atomic int gLastActivatePid = 0;
@@ -2038,7 +2039,7 @@ static void app_activated(int pid, double t) {
     }
     if (!click && !app_gone_near(t)) usleep(60000);
     if (app_gone_near(t) && gAppGoneAt >= click) { LOG("앱 켜짐 pid %d: 앞 앱을 가리거나 꺼서 macOS 가 켠 앱 → 무시\n", pid); return; }
-    int desktop = 0, kind = app_target(pid, click || cmdTab, &desktop);
+    int desktop = 0, kind = app_target(pid, click || cmdTab, &desktop, NULL);
     if (kind == APP_NONE) SKIP("지금 데스크탑에 창이 있거나 갈 곳 없음 → 그대로\n");
     #undef SKIP
     if (kind == APP_HANDOFF) {
@@ -2119,6 +2120,35 @@ void engine_space_changed(void) {
     gLastSpaceChange = t;
 }
 
+// ───────────── 다른 앱이 부탁하는 이동 (Pager 등) ─────────────
+// 다른 앱이 앱을 켠 뒤 그 '켜짐'을 보고 넘기면 0.1초 늦고, 켜지는 중이라 넘김 신호가 씹히고, 방금 넘긴 직후면 아예 무시함
+// → 켜기 전에 "이 앱 창이 있는 데스크탑으로" 를 직접 받아 Ctrl+숫자와 같은 길로 바로 넘김.
+// 요청 1번: int32 pid → 답 uint64: 갈 데스크탑 ID, 0 = 넘길 필요 없거나 우리가 못 감. 잠시 끔이면 답이 비어 있음
+#define JUMP_PORT "com.missionslider.app.jump"
+static CFDataRef jump_request(CFMessagePortRef port, SInt32 msg, CFDataRef data, void *info) {
+    int32_t pid = 0;
+    if (msg != 1 || !data || CFDataGetLength(data) != sizeof pid) return NULL;
+    CFDataGetBytes(data, CFRangeMake(0, sizeof pid), (UInt8 *)&pid);
+    Conf c = read_conf();
+    if (pid <= 0 || !c.enabled || !gTap) return NULL;
+    double t = now_s();
+    uint64_t space = 0; int desktop = 0;
+    if (overlay_state() == 0 && app_target(pid, true, &desktop, &space) == APP_JUMP) {
+        uint64_t gen = ++gGen; gKeyAt = t;                    // 키를 누른 것과 같게: 진행 중인 이동은 여기서 멈춤
+        dispatch_async(gQueue, ^{
+            LOG("부탁받아 이동: pid %d → %s %d (%.0fms 만에 시작)\n", pid, desktop > 0 ? "데스크탑" : "전체 화면 칸", abs(desktop), (now_s() - t) * 1000);
+            jump_step(gen, desktop, 0);
+            if (gAppJumped && gLastOwnSwitch > t) gAppJumped(pid);   // 도착하면 그 앱을 앞으로
+        });
+    } else { space = 0; if (gDebug) LOG("부탁받은 이동: pid %d 는 넘길 필요 없거나 못 감\n", pid); }
+    return CFDataCreate(NULL, (const UInt8 *)&space, sizeof space);
+}
+static void jump_port_start(void) {
+    CFMessagePortRef port = CFMessagePortCreateLocal(NULL, CFSTR(JUMP_PORT), jump_request, NULL, NULL);
+    if (port) CFMessagePortSetDispatchQueue(port, dispatch_queue_create("missionslider.jump", DISPATCH_QUEUE_SERIAL));   // 앱이 꺼질 때까지 둠
+    else LOG("이동 부탁을 받는 통로를 못 만듦\n");
+}
+
 // 키·트랙패드 탭을 만듦. 손쉬운 사용 권한이 없으면 false (앱이 잠시 뒤 다시 부름)
 bool engine_try_start(void) {
     if (gTap) return true;
@@ -2170,6 +2200,7 @@ bool engine_try_start(void) {
         });
         dispatch_resume(beat);
     }
+    jump_port_start();
     LOG("권한 확인됨, 시작\n");
     return true;
 }
